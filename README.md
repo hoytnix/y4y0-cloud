@@ -298,7 +298,7 @@ the point of client-side encryption.
 
 ## Verification done
 
-- `cargo test` (41 tests): PBKDF2 against the RFC 7914 vector; SHA-256
+- `cargo test` (42 tests): PBKDF2 against the RFC 7914 vector; SHA-256
   known vectors; file-level snapshot parsing, per-file hashing, and
   chunk reading at chunk boundaries (short final chunk, empty file,
   bad magic, version-1 rejection, truncation, unsafe/duplicate paths,
@@ -318,15 +318,18 @@ the point of client-side encryption.
   service client against a loopback mock of the service API over real
   HTTP (register, login, wrong password 401, duplicate register 409,
   logout, first-sign-in auto-registration, stored-session reuse,
-  bogus-token 401) with delta sync and restore through that mock. The
+  bogus-token 401, and a 413 storage-quota rejection reported as a
+  storage-limit error) with delta sync and restore through that mock. The
   old SigV4 tests are gone with request signing itself.
-- Service suite in `~/Dev/y4y0-cloud-service` (`node --test`, 13 tests
+- Service suite in `~/Dev/y4y0-cloud-service` (`node --test`, 16 tests
   against in-memory D1/R2 fakes): PBKDF2 verify including the chained
   passes above the deployed 100,000-per-call cap; register, login
   (wrong password and unknown user both 401), logout revocation,
   expired sessions; 401 without a token; ciphertext roundtrip under
   `users/<username>/`; cross-user isolation (the other user's reads
-  404 and writes stay in their own prefix); key allowlist; 4 MiB cap.
+  404 and writes stay in their own prefix); key allowlist; 4 MiB cap;
+  and the 11 GB per-user storage quota (413 with nothing stored,
+  overwrite deltas, deletes freeing space, usage matching stored bytes).
 - End-to-end with the release binary against the deployed service and
   the real `y4y0-cloud` bucket (throwaway accounts, cleaned up
   afterwards: every uploaded object deleted and the D1 account rows

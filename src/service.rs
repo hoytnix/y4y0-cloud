@@ -86,6 +86,14 @@ fn http_error(e: ureq::Error, what: &str) -> String {
             // never contains credentials or request data.
             let detail = json_string_field(&body, "error")
                 .unwrap_or_else(|| body.trim().chars().take(300).collect());
+            // The service's per-user storage quota rejection gets its
+            // own clear wording, not a generic upload failure.
+            if code == 413 && detail.to_ascii_lowercase().contains("storage quota exceeded") {
+                return format!(
+                    "{what} failed: storage limit exceeded \
+                     (HTTP {code} from the y4y0 Cloud service: {detail})"
+                );
+            }
             if detail.is_empty() {
                 format!("{what} failed: HTTP {code} from the y4y0 Cloud service (no error body)")
             } else {
@@ -415,6 +423,7 @@ mod tests {
         url: String,
         objects: Arc<Mutex<HashMap<String, Vec<u8>>>>,
         puts: Arc<Mutex<Vec<String>>>,
+        quota: Arc<AtomicBool>,
         shutdown: Arc<AtomicBool>,
         handle: Option<std::thread::JoinHandle<()>>,
     }
@@ -427,18 +436,20 @@ mod tests {
             let objects = Arc::new(Mutex::new(HashMap::new()));
             let puts = Arc::new(Mutex::new(Vec::new()));
             let users = Arc::new(Mutex::new(users));
+            let quota = Arc::new(AtomicBool::new(false));
             let shutdown = Arc::new(AtomicBool::new(false));
             let thread = {
                 let objects = Arc::clone(&objects);
                 let puts = Arc::clone(&puts);
                 let users = Arc::clone(&users);
+                let quota = Arc::clone(&quota);
                 let shutdown = Arc::clone(&shutdown);
                 std::thread::spawn(move || {
                     while !shutdown.load(Ordering::SeqCst) {
                         match listener.accept() {
                             Ok((stream, _)) => {
                                 let _ = stream.set_nonblocking(false);
-                                handle_conn(stream, &objects, &users, &puts);
+                                handle_conn(stream, &objects, &users, &puts, &quota);
                             }
                             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                                 std::thread::sleep(std::time::Duration::from_millis(2));
@@ -452,6 +463,7 @@ mod tests {
                 url: format!("http://{addr}"),
                 objects,
                 puts,
+                quota,
                 shutdown,
                 handle: Some(thread),
             }
@@ -466,6 +478,10 @@ mod tests {
 
         fn put_count(&self) -> usize {
             self.puts.lock().unwrap().len()
+        }
+
+        fn set_quota(&self, on: bool) {
+            self.quota.store(on, Ordering::SeqCst);
         }
     }
 
@@ -498,6 +514,7 @@ mod tests {
         objects: &Arc<Mutex<HashMap<String, Vec<u8>>>>,
         users: &Arc<Mutex<HashMap<String, String>>>,
         puts: &Arc<Mutex<Vec<String>>>,
+        quota: &Arc<AtomicBool>,
     ) {
         let mut writer = match stream.try_clone() {
             Ok(s) => s,
@@ -607,6 +624,17 @@ mod tests {
                     (401, "application/json", error_json("authentication required"))
                 }
             }
+            ("PUT", p) if p.starts_with("/objects/") && quota.load(Ordering::SeqCst) => {
+                if !authorized {
+                    (401, "application/json", error_json("authentication required"))
+                } else {
+                    (
+                        413,
+                        "application/json",
+                        error_json("storage quota exceeded: 11 GB limit"),
+                    )
+                }
+            }
             ("PUT", p) if p.starts_with("/objects/") => {
                 if !authorized {
                     (401, "application/json", error_json("authentication required"))
@@ -637,6 +665,7 @@ mod tests {
             401 => "Unauthorized",
             404 => "Not Found",
             409 => "Conflict",
+            413 => "Payload Too Large",
             _ => "Error",
         };
         let head = format!(
@@ -819,6 +848,42 @@ mod tests {
 
         mock.stop();
         empty_mock.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quota_rejection_is_reported_as_storage_limit() {
+        let dir = tempdir("quota-http");
+        let mut mock = MockService::start(HashMap::new());
+        let cfg = mock_cfg(&dir, &mock.url.clone());
+        let store = ServiceStore::new(&mock.url, MOCK_TOKEN);
+        std::fs::write(
+            &cfg.snapshot_path,
+            build_snapshot_bytes(b"{}", &[("notes.txt", None, b"alpha")]),
+        )
+        .unwrap();
+
+        // A normal upload succeeds first.
+        store.put("manifest.enc", b"x").unwrap();
+
+        // The service's quota rejection (413) surfaces as a clear
+        // storage-limit error, at both the store and the sync layer.
+        mock.set_quota(true);
+        let err = store.put("manifest.enc", b"x").unwrap_err();
+        assert!(err.contains("storage limit exceeded"), "got: {err}");
+        assert!(err.contains("storage quota exceeded: 11 GB limit"), "got: {err}");
+        assert!(err.contains("HTTP 413"), "got: {err}");
+
+        let err = match sync_with_iterations(&store, &cfg, "pw", 1_000) {
+            Ok(_) => panic!("sync under quota must fail"),
+            Err(e) => e,
+        };
+        assert!(err.contains("storage limit exceeded"), "got: {err}");
+        assert!(err.contains("HTTP 413"), "got: {err}");
+        // The failed sync never wrote its local manifest.
+        assert!(!cfg.manifest_path.exists());
+
+        mock.stop();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
