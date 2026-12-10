@@ -2,9 +2,9 @@
 // Copyright (C) 2026 Michael Hoyt
 
 //! y4y0 Cloud: a plain Rust system-tray app (no Tauri, no webview) that
-//! manually syncs the y4y0 snapshot file — data disk image plus page
-//! settings JSON — through the y4y0 Cloud service, encrypted with a
-//! passphrase. The service (username/password accounts, Worker + D1 in
+//! manually syncs the y4y0 snapshot file — the files on the y4y0
+//! filesystem plus page settings JSON — through the y4y0 Cloud service,
+//! encrypted with a passphrase. The service (username/password accounts, Worker + D1 in
 //! `~/Dev/y4y0-cloud-service`) mediates access to the shared private R2
 //! bucket server-side; this app never holds R2 credentials and only
 //! ever sends ciphertext. Sync is manual only: "Sync to cloud" uploads,
@@ -42,8 +42,8 @@ y4y0-cloud — manual tray sync of the y4y0 snapshot via the y4y0 Cloud service
 
 USAGE:
   y4y0-cloud            Run in the system tray (menu: Sync / Restore / Sign out / Quit)
-  y4y0-cloud --sync     Upload only the disk chunks that changed (delta sync)
-  y4y0-cloud --restore  Download the manifest and chunks, reassemble the snapshot
+  y4y0-cloud --sync     Upload only the files that changed (file-level delta sync)
+  y4y0-cloud --restore  Download the manifest and file chunks, reassemble the snapshot
   y4y0-cloud --login    Sign in to the service and store the session token
   y4y0-cloud --logout   Revoke the stored session and sign out locally
   y4y0-cloud --check    Show service sign-in state and snapshot settings (secrets hidden)
@@ -262,10 +262,10 @@ fn cli_check() -> i32 {
     );
     let local_manifest_status = match std::fs::read(&cfg.manifest_path) {
         Ok(bytes) => match manifest::Manifest::from_json(&bytes) {
-            Ok(m) => format!("{} chunks known in cloud", m.chunks.len()),
-            Err(_) => "unreadable (sync will re-upload every chunk)".to_string(),
+            Ok(m) => format!("{} files known in cloud", m.files.len()),
+            Err(_) => "unreadable (sync will re-upload every file)".to_string(),
         },
-        Err(_) => "missing (first sync uploads every chunk)".to_string(),
+        Err(_) => "missing (first sync uploads every file)".to_string(),
     };
     println!(
         "  local manifest: {} ({})",

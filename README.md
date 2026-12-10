@@ -8,11 +8,20 @@ your y4y0 state to the cloud. No Tauri, no webview, no JavaScript runtime,
 no background or automatic sync: you click, it syncs.
 
 The state that follows you between machines has two parts, both carried in
-one snapshot file:
+one file-level snapshot file:
 
-- the y4y0 data disk (the guest's ext4 disk image), and
+- the individual files on the y4y0 filesystem (each file tracked on its
+  own, with one hash per file), and
 - the page settings (the `kw.settings` JSON from localStorage: distro,
   memory, CPUs, network, display, sound).
+
+Sync is file-level: the app computes one SHA-256 hash per file and uploads
+only the files whose hash changed. A large file may be split into chunks
+for transfer and storage, but chunks are not individually hashed for
+change detection — there is one hash per file. The host app does not parse
+ext4 and does not rebuild disk images; the page/guest enumerates the files
+and produces the snapshot (the page companion, a separate follow-up — see
+*Snapshot file: page companion spec* below).
 
 This app moves that snapshot file to and from the **y4y0 Cloud
 service** (`~/Dev/y4y0-cloud-service`: a Cloudflare Worker with D1
@@ -35,10 +44,12 @@ Clicking the tray icon (a cloud glyph in the macOS menu bar) opens:
 - `Last sync: … — <username>` — status line for the last successful
   sync/restore (or `never`), plus the signed-in account (or
   `not signed in`)
-- `Sync to cloud` — delta sync: upload only the disk chunks that changed,
-  then the manifest (the result reports bytes uploaded vs. disk size)
-- `Restore from cloud` — download the manifest and its chunks, decrypt
-  them, and replace the local snapshot for the page to import
+- `Sync to cloud` — file-level delta sync: upload only the files whose
+  single hash changed (split into chunks for transfer), then the manifest
+  (the result reports bytes uploaded vs. total file size)
+- `Restore from cloud` — download the manifest and each file's chunks,
+  decrypt and reassemble them (verifying each file's single hash), and
+  replace the local snapshot for the page to import
 - `Sign out` — revoke the session on the service and delete the local
   session token (the next sync prompts for sign-in again)
 - `Quit y4y0 Cloud`
@@ -60,7 +71,7 @@ cargo build --release
 
 The release profile is size-first (`opt-level = "z"`, fat LTO,
 `panic = "abort"`, stripped, single codegen unit). The stripped binary is
-914,384 bytes (893 KiB, under the 1 MiB budget): blocking I/O only, with `tray-icon`
+930,944 bytes (909 KiB, under the 1 MiB budget): blocking I/O only, with `tray-icon`
 (native tray + `muda` menus), `ureq` over the system TLS stack (no
 `reqwest`, no Rustls/ring; the service API is HTTPS + Bearer token,
 with the `native-tls` connector passed explicitly), hand-rolled JSON
@@ -133,53 +144,114 @@ deleted or kept only for the settings above. The service itself is in
 `~/Dev/y4y0-cloud-service` (Worker + D1; see its README for endpoints,
 schema, and deploy steps).
 
-Cloud layout (delta sync; there is no whole-snapshot cloud object).
-The keys below are what this app sends to the service; the service
-stores them under `users/<username>/…` for the signed-in account (so
-the bucket holds `users/<username>/manifest.enc` and
-`users/<username>/chunks/<sha256-hex>`), and a session token can only
-ever reach its own prefix:
+Cloud layout (file-level delta sync; there is no whole-snapshot cloud
+object and no disk image). The keys below are what this app sends to the
+service; the service stores them under `users/<username>/…` for the
+signed-in account (so the bucket holds `users/<username>/manifest.enc`
+and `users/<username>/files/<file-sha256-hex>/<index>`), and a session
+token can only ever reach its own prefix:
 
-- `chunks/<sha256-hex>` — one encrypted object per distinct 1 MiB disk
-  chunk, content-addressed by the chunk's SHA-256 hash.
-- `manifest.enc` — the encrypted manifest: every chunk hash in disk order,
-  plus disk size, chunk size (1 MiB), and the page settings JSON.
+- `files/<file-sha256-hex>/<index>` — one encrypted transfer chunk of one
+  file. `<file-sha256-hex>` is the file's single SHA-256 hash (of the
+  whole file, from the manifest) and `<index>` is the decimal chunk index
+  (0, 1, 2, …). Chunks are sequential fixed-size (1 MiB) pieces of the
+  file; the last chunk may be smaller. They are not content-addressed by
+  their own hash — a chunk belongs to one file and is named by that
+  file's hash plus its index (files with different hashes never share a
+  chunk object, even when chunk bytes coincide). An empty file
+  has zero chunks and therefore no objects.
+- `manifest.enc` — the encrypted manifest: one entry per file (path,
+  size, the file's single SHA-256, chunk count, chunk size, and mode
+  where the page provided one), plus the global chunk size and the page
+  settings JSON. See *Snapshot file: page companion spec* for the exact
+  manifest JSON.
 
-Each sync re-hashes the raw disk, uploads only chunks whose hash is absent
-from the local manifest copy (already known to be in the cloud), then
-uploads the new manifest and updates the local copy (`manifest.json` next
-to the snapshot). Restore downloads the manifest and all its chunks,
-verifies each chunk hash, reassembles disk + settings, and replaces the
-local snapshot atomically (decrypt to a `.tmp` file, rename on success),
-so a wrong passphrase or a truncated download never clobbers your current
-snapshot. The sync result reports the saving, e.g. "uploaded 1.0 MiB of
-1.0 GiB — 1023 of 1024 chunks unchanged (1 uploaded)".
+Each sync computes every file's one SHA-256, uploads the chunks of only
+the files whose hash is absent from the local manifest copy (already
+known to be in the cloud — including a renamed file with identical
+contents, and a second file with identical contents), then uploads the
+new manifest and updates the local copy (`manifest.json` next to the
+snapshot). A mode-only or settings-only change uploads no file chunks,
+only the manifest. Restore downloads the manifest and, for each file,
+its chunks by file hash + index in order, concatenates them, verifies
+the reassembled file's SHA-256 matches the manifest's single hash and
+its size, and writes the reassembled file-level snapshot to the local
+snapshot location atomically (decrypt to a `.tmp` file, rename on
+success), so a wrong passphrase or a truncated download never clobbers
+your current snapshot and never places restored files. The sync result
+reports the saving, e.g. "uploaded 12 KiB of 1.0 GiB — 41 of 42 files
+unchanged (1 uploaded, 1 of 57 chunks uploaded)".
 
 ## Snapshot file: page companion spec
 
-This app treats the snapshot as an opaque file. Producing and consuming it
-is the page-side companion piece (not in this repo). The agreed format:
+This app treats the local snapshot as files plus settings; it never parses
+ext4 and never rebuilds a disk image. Producing and consuming the snapshot
+is the page-side companion piece (not in this repo, a separate follow-up).
+The file-level format defined here is the contract the page and the app
+agree on. The local snapshot location and manifest path are unchanged:
+`~/y4y0-cloud/snapshot.y4y0snap` is the file-level snapshot file and
+`~/y4y0-cloud/manifest.json` is the local manifest copy.
+
+### Local snapshot container (`snapshot.y4y0snap`, version 2)
 
 ```
 offset  size  contents
 0       8     magic "Y4Y0SNAP"
-8       1     version (1)
+8       1     version (2)
 9       4     settings length in bytes, big-endian u32
 13      N     page settings JSON (the localStorage kw.settings export:
               distro, memory, CPUs, net, display, sound)
-13+N    rest  y4y0 data disk image bytes (RAW, uncompressed), to end of file
+13+N    per file, in order until end of file:
+          4   path length in bytes, big-endian u32 (1..=8192)
+          8   file size in bytes, big-endian u64
+          4   mode: permission bits (0..=0o7777), or 0xFFFFFFFF when the
+              page cannot provide a mode
+          P   file path bytes (UTF-8, relative POSIX: no leading '/',
+              no empty, '.' or '..' segment), then the file contents
 ```
 
-The disk portion must be the raw image, never a gzip stream: gzip shifts
-every byte after an early change, so chunk hashes would all change and
-delta sync would save nothing. (The page's current Export downloads a
-`.gz` image; the page companion must produce this raw `.y4y0snap` format
-instead — see *Still open*.)
+Version 1 was the same header followed by one raw disk image; the app
+rejects it with a re-export prompt rather than misreading it as files.
+The page enumerates the files (regular files only), writes each entry in
+path order, and stores permission bits only (mask any file-type bits
+from a raw `st_mode`).
 
-- Page **export** writes this file to the agreed snapshot path; the tray
-  app's *Sync to cloud* then delta-syncs it.
+### Manifest (cloud `manifest.enc` plaintext; local copy `manifest.json`)
+
+One JSON object (version 2). Every file entry carries exactly one hash —
+the SHA-256 of the whole file contents:
+
+```json
+{"version":2,"salt_hex":"…","nonce_hex":"…",
+ "chunk_salt_hex":"…","chunk_base_nonce_hex":"…",
+ "chunk_key_check_hex":"…","iterations":600000,"chunk_size":1048576,
+ "files":[{"path":"home/user/notes.txt","size":123,
+            "sha256":"<64 lowercase hex, whole file>",
+            "chunks":1,"chunk_size":1048576,"mode":420}],
+ "settings":{…page settings…},"settings_hex":"<same settings bytes, hex>"}
+```
+
+- `path` — relative POSIX path; `size` — bytes;
+  `sha256` — the file's single hash; `chunks` — number of transfer chunks,
+  `ceil(size / chunk_size)` (0 for an empty file); `chunk_size` — 1048576
+  (1 MiB, sized to fit the service's 4 MiB per-object cap);
+  `mode` — permission bits (decimal; 420 = 0o644) or `null` where the
+  page cannot provide them.
+- The top-level crypto fields (`salt_hex`, `nonce_hex`, `chunk_salt_hex`,
+  `chunk_base_nonce_hex`, `chunk_key_check_hex`, `iterations`) are the
+  app's encryption bookkeeping (see *Encryption*); `settings` is the page
+  settings JSON verbatim and `settings_hex` the same bytes hex-encoded.
+- The app computes each file's hash from the container contents, so the
+  page does not hash files for the manifest; it supplies path, size,
+  mode, and contents. On restore the app writes the container back (same
+  entries, same order as the manifest) and the page restores each file
+  and its mode from it.
+
+- Page **export** writes this container to the agreed snapshot path; the
+  tray app's *Sync to cloud* then file-level delta-syncs it.
 - Page **import** reads the snapshot the tray app restored to the same
-  path and restores both the disk and the settings.
+  path and restores the files (with their modes) and the settings into
+  the guest.
 - The sync state (`last_sync`, `last_action`) lives in `state.txt` next to
   the snapshot and drives the tray status line. It is not part of the
   snapshot and is never uploaded. The local manifest copy (`manifest.json`,
@@ -198,18 +270,21 @@ XChaCha20-Poly1305 ciphertext+tag:
   tampering also fails decryption), followed by the ciphertext of the
   manifest JSON. The salt and base nonce repeat inside the JSON
   (`salt_hex`, `nonce_hex`) so restore can re-derive the manifest key.
-- Disk chunks: a separate stable salt/base nonce generated on the first
+- File chunks: a separate stable salt/base nonce generated on the first
   sync and carried in every manifest (`chunk_salt_hex`,
-  `chunk_base_nonce_hex`). Each chunk's nonce reuses the chunk-nonce
-  pattern with a counter derived from the chunk's own hash, and the hash
-  is the AAD. Stability is what lets chunks uploaded by earlier syncs
-  stay decryptable when a later sync uploads only the changed ones; a
-  fresh key per sync could not decrypt them. A key fingerprint in the
-  manifest (`chunk_key_check_hex`) makes a passphrase change re-upload
-  every chunk under the new key.
+  `chunk_base_nonce_hex`). Each chunk's nonce is derived from its file's
+  single hash plus the chunk index (SHA-256 of a domain string, the file
+  hash digest, and the index, XORed into the base nonce), and the chunk
+  key `files/<file-sha256>/<index>` is the AAD, so chunks cannot be
+  swapped between files or positions. Stability is what lets chunks
+  uploaded by earlier syncs stay decryptable when a later sync uploads
+  only the changed files; a fresh key per sync could not decrypt them.
+  A key fingerprint in the manifest (`chunk_key_check_hex`) makes a
+  passphrase change re-upload every file chunk under the new key.
 
 Chunk and manifest objects are handled one at a time (at most one 1 MiB
-chunk in memory), so multi-gigabyte disks are never loaded whole.
+file chunk in memory; file hashing streams), so large files are never
+loaded whole.
 
 Prompts: on macOS a hidden-input dialog (works when launched from
 Finder); sync asks twice so a typo cannot lock the only cloud copy away.
@@ -223,15 +298,21 @@ the point of client-side encryption.
 
 ## Verification done
 
-- `cargo test` (34 tests): PBKDF2 against the RFC 7914 vector; SHA-256
-  known vectors; snapshot parsing and chunk hashing/reading at chunk
-  boundaries (short final chunk, empty disk, bad magic, truncation);
-  manifest JSON roundtrips (settings with braces/quotes/whitespace,
-  corrupt manifests) and content-addressed chunk keys; delta two-sync
-  against an in-memory store (second sync uploads only the changed chunk
-  object plus the manifest, no `snapshot.enc` ever written), unchanged
-  re-sync, duplicate chunks, passphrase change, tampered chunk, and
-  wrong-passphrase restore preserving the local file; UTC date math;
+- `cargo test` (41 tests): PBKDF2 against the RFC 7914 vector; SHA-256
+  known vectors; file-level snapshot parsing, per-file hashing, and
+  chunk reading at chunk boundaries (short final chunk, empty file,
+  bad magic, version-1 rejection, truncation, unsafe/duplicate paths,
+  bad modes); manifest JSON roundtrips (settings with braces/quotes/
+  whitespace, quoted/unicode paths, corrupt manifests, one hash per
+  file) and `files/<file-hash>/<index>` keys; file-level two-sync
+  against an in-memory store (first sync uploads every file's chunks +
+  manifest; changing one file uploads only that file's chunks plus the
+  manifest, no `snapshot.enc` and no `chunks/` object ever written),
+  unchanged re-sync (manifest only, including after a rename),
+  identical files, a file larger than one chunk splitting into 3 chunks
+  and reassembling byte-identical with its single SHA-256 verified,
+  passphrase change, tampered chunk, and wrong-passphrase restore
+  preserving the local file; UTC date math;
   service-URL normalization; session-file save/load/clear including the
   mode-0600 check on Unix; hand-rolled JSON escape/parse; and the
   service client against a loopback mock of the service API over real
@@ -248,23 +329,25 @@ the point of client-side encryption.
   404 and writes stay in their own prefix); key allowlist; 4 MiB cap.
 - End-to-end with the release binary against the deployed service and
   the real `y4y0-cloud` bucket (throwaway accounts, cleaned up
-  afterwards with the bucket prefix and D1 rows verified deleted):
-  `--check` reported not-signed-in (exit 1); `--login` created the
-  account and stored a mode-0600 session; `--check` then reported
-  signed-in (exit 0); first sync uploaded 3 chunks + manifest
-  (2.0 MiB of a 2,109,497-byte disk); after changing 3 bytes in one
-  chunk, the second sync uploaded only that chunk + manifest
-  ("2 of 3 chunks unchanged (1 uploaded)"); restore after deleting the
-  local snapshot and manifest reproduced the snapshot byte-identically
-  (matching SHA-256); wrong-passphrase restore failed without placing
-  a file; a second account's restore got a manifest 404 (prefix
-  isolation); `--logout` removed the local session. A local
-  `wrangler dev` smoke test (health/register/login/put/get/isolation)
-  also passed — and live testing is what surfaced two bugs already
-  fixed here: the deployed runtime caps PBKDF2 at 100,000 iterations
-  per call (the service now chains passes to reach 600,000), and ureq
-  needs the `native-tls` connector passed explicitly for HTTPS.
-- Stripped release binary: 914,384 bytes, under 1 MiB (see build notes
+  afterwards: every uploaded object deleted and the D1 account rows
+  verified gone, 0 remaining): `--check` reported not-signed-in
+  (exit 1); `--login` created the account and stored a mode-0600
+  session; `--check` then reported signed-in (exit 0); with a synthetic
+  file-level snapshot (4 files, including a 2,098,151-byte file larger
+  than one chunk and an empty file), the first sync uploaded all files
+  (5 chunks + manifest); after changing only one small file, the second
+  sync uploaded only that file's chunk + manifest ("3 of 4 files
+  unchanged (1 uploaded, 1 of 5 chunks uploaded)"); restore after
+  deleting the local snapshot and manifest reproduced the container
+  byte-identically, with every file's contents, mode, and single
+  SHA-256 verified; wrong-passphrase restore failed (exit 1) leaving
+  the local snapshot untouched; a second throwaway account's restore
+  got a manifest 404 and placed no file (prefix isolation);
+  `--logout` removed the local session. (Earlier live testing also
+  surfaced the deployed runtime's 100,000-iteration PBKDF2 cap, worked
+  around by chained passes in the service, and ureq's need for the
+  explicit `native-tls` connector for HTTPS.)
+- Stripped release binary: 930,944 bytes, under 1 MiB (see build notes
   above; check with `stat -f%z target/release/y4y0-cloud` on macOS).
 
 ## Still open
@@ -276,10 +359,12 @@ the point of client-side encryption.
   open on the service side: no password reset or account recovery,
   and no in-Worker rate limiting on `/auth/*` (see the service
   README's *Known limits*).
-- **Page companion**: export/import of the raw `.y4y0snap` format above
-  in the y4y0 page (separate piece, not in this repo). The page must
-  produce the raw disk image, not the current gzip Export, or delta
-  sync cannot work.
+- **Page companion** (the remaining piece): producing and consuming the
+  file-level `.y4y0snap` snapshot defined above in the y4y0 page
+  (separate follow-up, not in this repo). The page/guest must enumerate
+  the files, write the version-2 container on export, and restore the
+  files and settings from it on import; this app and the service already
+  handle that format end to end.
 - **Platforms**: macOS is the primary target (menu-bar tray via AppKit).
   Other platforms build and run the same sync logic with a polling loop
   where the native tray backend requires no run loop; treat them as

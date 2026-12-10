@@ -19,9 +19,10 @@
 //! nonces stored. Encryption and decryption stream in 1 MiB chunks, so a
 //! multi-gigabyte data disk is never held in memory.
 //!
-//! Delta sync (see `delta.rs`) reuses this header, PBKDF2, and the chunk
-//! nonce pattern, but derives one key per sync and encrypts each 1 MiB disk
-//! chunk and the manifest as separate objects with [`encrypt_with_key`].
+//! Delta sync (see `delta.rs`) reuses this header and PBKDF2, but derives
+//! keys once per sync and encrypts each 1 MiB file chunk and the manifest
+//! as separate objects with [`encrypt_with_key`]; file-chunk nonces are
+//! derived from the file's single hash plus the chunk index.
 
 use std::io::{Read, Write};
 
@@ -140,7 +141,7 @@ pub fn ciphertext_len(plain_len: u64) -> u64 {
     HEADER_LEN as u64 + plain_len + chunks * (4 + TAG_LEN as u64)
 }
 
-/// SHA-256 of `data` as lowercase hex (chunk content addresses, snapshot checks).
+/// SHA-256 of `data` as lowercase hex (one hash per file, snapshot checks).
 pub fn sha256_hex(data: &[u8]) -> String {
     crate::util::hex_encode(&Sha256::digest(data))
 }

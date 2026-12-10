@@ -6,7 +6,7 @@ name = "y4y0-cloud"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.92"
-description = "Manual system-tray sync of the y4y0 snapshot (data disk + page settings) via the y4y0 Cloud service (per-user ciphertext storage in a private R2 bucket), encrypted with a passphrase."
+description = "Manual system-tray sync of the y4y0 file-level snapshot (guest files + page settings) via the y4y0 Cloud service (per-user ciphertext storage in a private R2 bucket), encrypted with a passphrase."
 license = "GPL-2.0-or-later"
 
 [[bin]]

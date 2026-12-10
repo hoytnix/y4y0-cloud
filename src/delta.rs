@@ -1,81 +1,104 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 Michael Hoyt
 
-//! Delta sync and restore over content-addressed chunks plus a manifest.
+//! File-level sync and restore: one hash per file, upload only changed
+//! files.
 //!
-//! Sync splits the snapshot's raw disk image into 1 MiB chunks, SHA-256
-//! hashes each chunk, and uploads only chunks whose hash is absent from the
-//! local manifest copy (known to already be in the cloud). Each chunk is
-//! stored at `chunks/<sha256-hex>`; the encrypted manifest at
-//! `manifest.enc` lists every hash in disk order plus the disk size, chunk
-//! size, and page settings JSON. There is no whole-snapshot cloud object.
-//! Those are the client-visible keys: the service stores them under
-//! `users/<username>/...` for the signed-in account (see `service.rs`).
+//! Sync reads the file-level snapshot (`snapshot.rs`: settings plus
+//! files), computes ONE SHA-256 per file over its whole contents, and
+//! compares it with the local manifest from the last sync
+//! (`manifest.json`). A file whose hash (and size) is already known is
+//! skipped entirely. A new or changed file is split into fixed-size
+//! transfer chunks (1 MiB, sized to fit the service's per-object cap)
+//! and each chunk is uploaded at `files/<file-sha256-hex>/<index>`,
+//! then the encrypted manifest at `manifest.enc` is uploaded and the
+//! local manifest copy updated. Chunks are NOT hashed individually for
+//! change detection and are NOT content-addressed by their own hash:
+//! a chunk belongs to one file and is named by that file's single hash
+//! plus its index. There is no whole-snapshot cloud object and no disk
+//! image anywhere in this flow. Those are the client-visible keys: the
+//! service stores them under `users/<username>/...` for the signed-in
+//! account (see `service.rs`).
 //!
 //! Keys are derived once per sync with PBKDF2-HMAC-SHA256 (600,000
-//! iterations), never per chunk: the manifest object uses a fresh salt per
-//! sync (carried in its 61-byte header and repeated in the manifest JSON,
-//! AAD = header, nonce counter reserved), while disk chunks use a stable
-//! salt generated on first sync and carried in every manifest, with each
-//! chunk's nonce counter derived from its own hash (AAD = hash). The stable
-//! chunk key is what lets chunks uploaded by earlier syncs stay decryptable
-//! when later syncs upload only the changed ones; a fresh key per sync
-//! could not decrypt them. Restore reverses this, verifies every chunk's
-//! hash, and installs the snapshot atomically (temp file, then rename).
+//! iterations), never per chunk: the manifest object uses a fresh salt
+//! per sync (carried in its 61-byte header and repeated in the manifest
+//! JSON, AAD = header, nonce counter reserved), while file chunks use
+//! a stable salt generated on first sync and carried in every manifest,
+//! with each chunk's nonce derived from its file hash and chunk index
+//! (AAD = `files/<file-hash>/<index>`). The stable chunk key is what
+//! lets chunks uploaded by earlier syncs stay decryptable when later
+//! syncs upload only the changed files; a fresh key per sync could not
+//! decrypt them. Restore downloads the manifest, then each file's
+//! chunks by file hash + index in order, concatenates them, verifies
+//! the reassembled file's single SHA-256 and size against the manifest,
+//! and installs the snapshot atomically (temp file, then rename; any
+//! failure leaves the current snapshot untouched and places no files).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+
+use sha2::{Digest, Sha256};
 
 use crate::config::Config;
 use crate::crypto::{
     build_header, chunk_nonce, decrypt_with_key, derive_key, encrypt_with_key, new_salt_and_nonce,
     parse_header, sha256_hex, Header, PBKDF2_ITERATIONS, HEADER_LEN as ENC_HEADER_LEN,
 };
-use crate::manifest::{Manifest, CHUNK_SIZE, MANIFEST_KEY, MANIFEST_NONCE_COUNTER};
+use crate::manifest::{FileEntry, Manifest, CHUNK_SIZE, MANIFEST_KEY, MANIFEST_NONCE_COUNTER};
 use crate::service::ObjectStore;
 use crate::snapshot::{
-    chunk_count, disk_chunk_len, hash_disk_chunks, parse_snapshot, read_disk_chunk,
-    write_snapshot_header,
+    chunk_count, file_chunk_len, hash_file, parse_snapshot, read_file_chunk,
+    write_file_entry_header, write_snapshot_header,
 };
-use crate::util::{hex_decode, human_bytes, Res};
+use crate::util::{hex_decode, hex_encode, human_bytes, Res};
 
 pub struct SyncReport {
-    pub disk_size: u64,
+    /// Sum of every file's size in the snapshot.
+    pub total_bytes: u64,
+    pub total_files: usize,
+    /// Files whose chunks were uploaded this sync (new or changed).
+    pub uploaded_files: usize,
+    /// Files skipped because their single hash was already in the cloud.
+    pub unchanged_files: usize,
     pub total_chunks: usize,
     pub uploaded_chunks: usize,
-    /// Chunk positions whose hash was already known in the cloud.
-    pub unchanged_chunks: usize,
-    /// Ciphertext bytes uploaded (changed chunks plus the manifest object).
+    /// Ciphertext bytes uploaded (changed file chunks plus the manifest).
     pub bytes_uploaded: u64,
 }
 
 impl SyncReport {
     pub fn message(&self, who: &str) -> String {
         format!(
-            "Synced via the y4y0 Cloud service ({who}): uploaded {} of {} — {} of {} chunks unchanged ({} uploaded).",
+            "Synced via the y4y0 Cloud service ({who}): uploaded {} of {} — {} of {} files unchanged ({} uploaded, {} of {} chunks uploaded).",
             human_bytes(self.bytes_uploaded),
-            human_bytes(self.disk_size),
-            self.unchanged_chunks,
-            self.total_chunks,
-            self.uploaded_chunks
+            human_bytes(self.total_bytes),
+            self.unchanged_files,
+            self.total_files,
+            self.uploaded_files,
+            self.uploaded_chunks,
+            self.total_chunks
         )
     }
 }
 
 pub struct RestoreReport {
     pub snapshot_len: u64,
-    pub disk_size: u64,
+    /// Sum of every restored file's size.
+    pub total_bytes: u64,
+    pub total_files: usize,
     pub total_chunks: usize,
 }
 
 impl RestoreReport {
     pub fn message(&self, who: &str) -> String {
         format!(
-            "Restored {} snapshot via the y4y0 Cloud service ({who}) ({} disk, {} chunks).",
+            "Restored {} snapshot via the y4y0 Cloud service ({who}) ({} files, {} bytes, {} chunks).",
             human_bytes(self.snapshot_len),
-            human_bytes(self.disk_size),
+            self.total_files,
+            human_bytes(self.total_bytes),
             self.total_chunks
         )
     }
@@ -93,9 +116,9 @@ fn tmp_sibling(path: &Path) -> PathBuf {
     }
 }
 
-/// The local plaintext manifest copy, if present and parseable. A missing or
-/// corrupt copy means "nothing known in the cloud": sync re-uploads chunks,
-/// which is wasteful but always safe.
+/// The local plaintext manifest copy, if present and parseable. A missing
+/// or corrupt copy (including a pre-file-level one) means "nothing known
+/// in the cloud": sync re-uploads every file, which is wasteful but safe.
 fn load_local_manifest(path: &Path) -> Option<Manifest> {
     let bytes = std::fs::read(path).ok()?;
     Manifest::from_json(&bytes).ok()
@@ -118,15 +141,23 @@ fn save_local_manifest(path: &Path, json: &[u8]) -> Res<()> {
     })
 }
 
-/// Nonce counter for one chunk, derived from its own hash (first 8 digest
-/// bytes) so the same chunk always gets the same nonce under the stable
-/// chunk key, whatever sync uploads it and wherever it sits in the disk.
-fn chunk_counter(hash: &str) -> u64 {
-    let digest = hex_decode(hash).unwrap_or_default();
-    let mut bytes = [0u8; 8];
-    let take = digest.len().min(8);
-    bytes[..take].copy_from_slice(&digest[..take]);
-    u64::from_le_bytes(bytes)
+/// Nonce for one file chunk, derived from the file's single hash and the
+/// chunk index: SHA-256(domain || file-hash digest || index BE), first
+/// 24 bytes XOR the stable chunk base nonce. The same file chunk always
+/// gets the same nonce under the stable chunk key, whatever sync uploads
+/// it; different (file, index) pairs get unrelated nonces.
+fn file_chunk_nonce(base: &[u8; 24], file_hash: &str, index: u64) -> [u8; 24] {
+    let digest = hex_decode(file_hash).unwrap_or_default();
+    let mut hasher = Sha256::new();
+    hasher.update(b"y4y0-file-chunk-v1\0");
+    hasher.update(&digest);
+    hasher.update(index.to_be_bytes());
+    let derived = hasher.finalize();
+    let mut nonce = *base;
+    for i in 0..24 {
+        nonce[i] ^= derived[i];
+    }
+    nonce
 }
 
 /// Fingerprint of the chunk key (first 8 bytes of its SHA-256), stored in
@@ -135,7 +166,8 @@ fn key_check(chunk_key: &[u8; 32]) -> Vec<u8> {
     hex_decode(&sha256_hex(chunk_key)[..16]).unwrap_or_default()
 }
 
-/// Sync the local snapshot to the cloud, uploading only changed chunks.
+/// Sync the local file-level snapshot to the cloud, uploading only the
+/// files whose single hash differs from the last synced manifest.
 pub fn sync_snapshot(store: &dyn ObjectStore, cfg: &Config, passphrase: &str) -> Res<SyncReport> {
     sync_with_iterations(store, cfg, passphrase, PBKDF2_ITERATIONS)
 }
@@ -150,7 +182,21 @@ pub(crate) fn sync_with_iterations(
         return Err("empty passphrase".into());
     }
     let info = parse_snapshot(&cfg.snapshot_path)?;
-    let hashes = hash_disk_chunks(&cfg.snapshot_path, &info, CHUNK_SIZE)?;
+    // One hash per file, computed over the whole file contents.
+    let mut entries: Vec<FileEntry> = Vec::with_capacity(info.files.len());
+    for f in &info.files {
+        let sha256 = hash_file(&cfg.snapshot_path, f)?;
+        entries.push(FileEntry {
+            path: f.path.clone(),
+            size: f.size,
+            sha256,
+            chunks: chunk_count(f.size, CHUNK_SIZE),
+            chunk_size: CHUNK_SIZE,
+            mode: f.mode,
+        });
+    }
+    let total_bytes: u64 = entries.iter().map(|e| e.size).sum();
+    let total_chunks: usize = entries.iter().map(|e| e.chunks as usize).sum();
     let local = load_local_manifest(&cfg.manifest_path);
     // Stable chunk key material: generated on first sync, carried in every
     // manifest afterwards so chunks uploaded by earlier syncs stay
@@ -163,49 +209,59 @@ pub(crate) fn sync_with_iterations(
     let chunk_key_check = key_check(&chunk_key);
     // A different passphrase derives a different chunk key: previously
     // uploaded chunks would not decrypt under it, so treat nothing as
-    // known and re-upload every chunk under the new key.
-    let known: HashSet<String> = match &local {
+    // known and re-upload every file under the new key. Known files are
+    // matched by (single file hash, size): the hash is the identity of
+    // the file's chunks in the cloud.
+    let known: HashSet<(String, u64)> = match &local {
         Some(m) if m.chunk_key_check == chunk_key_check => {
-            m.chunks.iter().cloned().collect()
+            m.files.iter().map(|f| (f.sha256.clone(), f.size)).collect()
         }
         _ => HashSet::new(),
     };
-    let unchanged_chunks = hashes.iter().filter(|h| known.contains(*h)).count();
-    let mut first_index: HashMap<&str, u64> = HashMap::new();
-    for (i, h) in hashes.iter().enumerate() {
-        first_index.entry(h.as_str()).or_insert(i as u64);
-    }
 
     // The manifest object itself gets a fresh salt per sync (its header
     // carries it, so restore can bootstrap), derived once like the chunk key.
     let (salt, base_nonce) = new_salt_and_nonce()?;
     let key = derive_key(passphrase, &salt, iterations);
 
+    let mut uploaded_files = 0usize;
+    let mut unchanged_files = 0usize;
     let mut uploaded_chunks = 0usize;
     let mut chunk_bytes_uploaded: u64 = 0;
-    let mut seen: HashSet<&str> = HashSet::new();
-    for hash in &hashes {
-        if !seen.insert(hash.as_str()) || known.contains(hash) {
+    // Content uploaded earlier in this same sync (two files, one content):
+    // their chunks under files/<hash>/<index> are already in the cloud.
+    let mut uploaded_this_sync: HashSet<(String, u64)> = HashSet::new();
+    for (snap_file, entry) in info.files.iter().zip(entries.iter()) {
+        let identity = (entry.sha256.clone(), entry.size);
+        if known.contains(&identity) || uploaded_this_sync.contains(&identity) {
+            unchanged_files += 1;
             continue;
         }
-        let plain = read_disk_chunk(
-            &cfg.snapshot_path,
-            &info,
-            first_index[hash.as_str()],
-            CHUNK_SIZE,
-        )?;
-        if sha256_hex(&plain) != *hash {
-            return Err(
-                "the snapshot changed during sync; run sync again".to_string(),
-            );
+        uploaded_files += 1;
+        if entry.chunks > 0 {
+            // Re-hash while reading the chunks for upload: if the snapshot
+            // changed under us, the reassembled hash will not match the
+            // file's single hash and sync aborts before the manifest.
+            let mut hasher = Sha256::new();
+            for index in 0..entry.chunks {
+                let plain = read_file_chunk(&cfg.snapshot_path, snap_file, index, CHUNK_SIZE)?;
+                hasher.update(&plain);
+                let nonce = file_chunk_nonce(&chunk_base_nonce, &entry.sha256, index);
+                let aad = Manifest::file_chunk_key(&entry.sha256, index);
+                let ct = encrypt_with_key(&chunk_key, &nonce, aad.as_bytes(), &plain);
+                store
+                    .put(&aad, &ct)
+                    .map_err(|e| format!("cannot upload a chunk of {}: {e}", entry.path))?;
+                uploaded_chunks += 1;
+                chunk_bytes_uploaded += ct.len() as u64;
+            }
+            if hex_encode(&hasher.finalize()) != entry.sha256 {
+                return Err(
+                    "the snapshot changed during sync; run sync again".to_string(),
+                );
+            }
         }
-        let nonce = chunk_nonce(&chunk_base_nonce, chunk_counter(hash));
-        let ct = encrypt_with_key(&chunk_key, &nonce, hash.as_bytes(), &plain);
-        store
-            .put(&Manifest::chunk_key(hash), &ct)
-            .map_err(|e| format!("cannot upload a disk chunk: {e}"))?;
-        uploaded_chunks += 1;
-        chunk_bytes_uploaded += ct.len() as u64;
+        uploaded_this_sync.insert(identity);
     }
 
     let manifest = Manifest {
@@ -216,9 +272,8 @@ pub(crate) fn sync_with_iterations(
         chunk_key_check,
         iterations,
         chunk_size: CHUNK_SIZE,
-        disk_size: info.disk_size,
         settings: info.settings.clone(),
-        chunks: hashes.clone(),
+        files: entries,
     };
     let json = manifest.to_json()?;
     let header = Header {
@@ -244,17 +299,20 @@ pub(crate) fn sync_with_iterations(
     // Only now that the cloud manifest is in place: update the local copy.
     save_local_manifest(&cfg.manifest_path, &json)?;
     Ok(SyncReport {
-        disk_size: info.disk_size,
-        total_chunks: hashes.len(),
+        total_bytes,
+        total_files: manifest.files.len(),
+        uploaded_files,
+        unchanged_files,
+        total_chunks,
         uploaded_chunks,
-        unchanged_chunks,
         bytes_uploaded,
     })
 }
 
-/// Download the cloud manifest and chunks, reassemble the snapshot, and
-/// atomically replace the local snapshot file (temp file, rename on success;
-/// any failure leaves the current snapshot untouched).
+/// Download the cloud manifest and each file's chunks, reassemble every
+/// file (verifying its single SHA-256 and size), and atomically replace
+/// the local snapshot (temp file, rename on success; any failure leaves
+/// the current snapshot untouched and places no restored files).
 pub fn restore_snapshot(
     store: &dyn ObjectStore,
     cfg: &Config,
@@ -291,9 +349,13 @@ pub fn restore_snapshot(
             manifest.chunk_size
         ));
     }
-    let want_chunks = chunk_count(manifest.disk_size, manifest.chunk_size);
-    if want_chunks as usize != manifest.chunks.len() {
-        return Err("corrupt cloud manifest (chunk count does not match disk size)".into());
+    for f in &manifest.files {
+        if f.chunk_size != CHUNK_SIZE {
+            return Err(format!(
+                "unsupported chunk size {} for file {:?} (expected {CHUNK_SIZE})",
+                f.chunk_size, f.path
+            ));
+        }
     }
     let chunk_key = derive_key(passphrase, &manifest.chunk_salt, manifest.iterations);
     if !manifest.chunk_key_check.is_empty() && manifest.chunk_key_check != key_check(&chunk_key) {
@@ -309,14 +371,15 @@ pub fn restore_snapshot(
         }
     }
     let tmp_path = tmp_sibling(&cfg.snapshot_path);
-    let assembled = restore_chunks(store, &manifest, &chunk_key, &tmp_path);
-    let disk_size = match assembled {
+    let assembled = restore_files(store, &manifest, &chunk_key, &tmp_path);
+    let total_bytes = match assembled {
         Ok(n) => n,
         Err(e) => {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(e);
         }
     };
+    let snapshot_len = std::fs::metadata(&tmp_path).map(|m| m.len()).unwrap_or(0);
     std::fs::rename(&tmp_path, &cfg.snapshot_path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp_path);
         format!(
@@ -324,19 +387,20 @@ pub fn restore_snapshot(
             cfg.snapshot_path.display()
         )
     })?;
-    // The restored chunks are known to be in the cloud; remember them locally
+    // The restored files are known to be in the cloud; remember them locally
     // so the next sync stays delta-sized. Best effort: the restore succeeded.
     if let Err(e) = save_local_manifest(&cfg.manifest_path, &json) {
         eprintln!("y4y0-cloud: warning: cannot save the local manifest: {e}");
     }
     Ok(RestoreReport {
-        snapshot_len: 13 + manifest.settings.len() as u64 + disk_size,
-        disk_size,
-        total_chunks: manifest.chunks.len(),
+        snapshot_len,
+        total_bytes,
+        total_files: manifest.files.len(),
+        total_chunks: manifest.files.iter().map(|f| f.chunks as usize).sum(),
     })
 }
 
-fn restore_chunks(
+fn restore_files(
     store: &dyn ObjectStore,
     manifest: &Manifest,
     chunk_key: &[u8; 32],
@@ -346,43 +410,62 @@ fn restore_chunks(
         .map_err(|e| format!("cannot write {}: {e}", tmp_path.display()))?;
     write_snapshot_header(&mut out, &manifest.settings)?;
     let mut total: u64 = 0;
-    for (i, hash) in manifest.chunks.iter().enumerate() {
-        let ct = store
-            .get(&Manifest::chunk_key(hash))
-            .map_err(|e| format!("cannot download disk chunk {}: {e}", i + 1))?;
-        let nonce = chunk_nonce(&manifest.chunk_base_nonce, chunk_counter(hash));
-        let plain = decrypt_with_key(chunk_key, &nonce, hash.as_bytes(), &ct)
-            .map_err(|e| format!("cannot decrypt disk chunk {}: {e}", i + 1))?;
-        let want = disk_chunk_len(manifest.disk_size, manifest.chunk_size, i as u64)?;
-        if plain.len() as u64 != want {
+    for entry in &manifest.files {
+        write_file_entry_header(&mut out, &entry.path, entry.size, entry.mode)?;
+        let mut hasher = Sha256::new();
+        let mut written: u64 = 0;
+        for index in 0..entry.chunks {
+            let key = Manifest::file_chunk_key(&entry.sha256, index);
+            let ct = store
+                .get(&key)
+                .map_err(|e| {
+                    format!(
+                        "cannot download chunk {index} of {}: {e}",
+                        entry.path
+                    )
+                })?;
+            let nonce = file_chunk_nonce(&manifest.chunk_base_nonce, &entry.sha256, index);
+            let plain = decrypt_with_key(chunk_key, &nonce, key.as_bytes(), &ct).map_err(|e| {
+                format!("cannot decrypt chunk {index} of {}: {e}", entry.path)
+            })?;
+            let want = file_chunk_len(entry.size, entry.chunk_size, index)?;
+            if plain.len() as u64 != want {
+                return Err(format!(
+                    "corrupt cloud chunk {index} of {} (size {} bytes, expected {want})",
+                    entry.path,
+                    plain.len()
+                ));
+            }
+            hasher.update(&plain);
+            out.write_all(&plain)
+                .map_err(|e| format!("cannot write the restored snapshot: {e}"))?;
+            written += plain.len() as u64;
+        }
+        // The reassembled file must match the manifest's ONE hash and size.
+        if written != entry.size {
             return Err(format!(
-                "corrupt cloud chunk {} (size {} bytes, expected {want})",
-                i + 1,
-                plain.len()
+                "corrupt cloud manifest (size mismatch for {})",
+                entry.path
             ));
         }
-        if sha256_hex(&plain) != *hash {
+        if hex_encode(&hasher.finalize()) != entry.sha256 {
             return Err(format!(
-                "corrupt cloud chunk {} (hash mismatch)",
-                i + 1
+                "corrupt cloud file {} (hash mismatch)",
+                entry.path
             ));
         }
-        out.write_all(&plain)
-            .map_err(|e| format!("cannot write the restored snapshot: {e}"))?;
-        total += plain.len() as u64;
+        total += written;
     }
     out.flush()
         .map_err(|e| format!("cannot finish the restored snapshot: {e}"))?;
-    if total != manifest.disk_size {
-        return Err("corrupt cloud manifest (disk size mismatch)".into());
-    }
     Ok(total)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::snapshot::build_snapshot_bytes;
+    use crate::snapshot::{build_snapshot_bytes, parse_snapshot, read_file_chunk};
+    use std::collections::HashMap;
     use std::sync::Mutex;
 
     /// In-memory cloud: records every PUT key in order, like a mock S3 log.
@@ -454,12 +537,15 @@ mod tests {
         }
     }
 
-    fn filled(byte: u8) -> Vec<u8> {
-        vec![byte; CHUNK_SIZE as usize]
+    type Files<'a> = [(&'a str, Option<u32>, &'a [u8])];
+
+    fn write_snapshot(cfg: &Config, settings: &[u8], files: &Files) {
+        std::fs::write(&cfg.snapshot_path, build_snapshot_bytes(settings, files)).unwrap();
     }
 
-    fn write_snapshot(cfg: &Config, settings: &[u8], disk: &[u8]) {
-        std::fs::write(&cfg.snapshot_path, build_snapshot_bytes(settings, disk)).unwrap();
+    /// A file larger than one chunk: 2 full chunks + a 999-byte tail.
+    fn big_file() -> Vec<u8> {
+        (0..(2 * CHUNK_SIZE + 999)).map(|i| (i % 251) as u8).collect()
     }
 
     fn concat(chunks: &[Vec<u8>]) -> Vec<u8> {
@@ -472,40 +558,72 @@ mod tests {
     const TEST_ITERS: u32 = 1_000;
 
     #[test]
-    fn two_syncs_upload_only_the_changed_chunk() {
-        let dir = tempdir("two-sync");
+    fn first_sync_then_changing_one_file_uploads_only_that_file() {
+        let dir = tempdir("two-sync-files");
         let cfg = test_cfg(&dir, "snapshot.y4y0snap", "manifest.json");
         let store = MemoryStore::new();
         let settings = b"{\"distro\":\"alpine\",\"memory\":512}";
-        write_snapshot(&cfg, settings, &concat(&[filled(1), filled(2), filled(3)]));
+        let big = big_file();
+        let notes: &[u8] = b"hello notes";
+        write_snapshot(
+            &cfg,
+            settings,
+            &[
+                ("home/user/notes.txt", Some(0o644), notes),
+                ("data/big.bin", Some(0o600), &big),
+                ("empty", None, b""),
+            ],
+        );
 
         let rep1 = sync_with_iterations(&store, &cfg, "pw", TEST_ITERS).unwrap();
-        assert_eq!(rep1.disk_size, 3 * CHUNK_SIZE);
-        assert!(rep1.bytes_uploaded > 3 * CHUNK_SIZE);
-        assert_eq!(rep1.total_chunks, 3);
-        assert_eq!(rep1.uploaded_chunks, 3);
-        assert_eq!(rep1.unchanged_chunks, 0);
-        assert_eq!(store.put_count(), 4, "3 chunks + manifest");
+        assert_eq!(rep1.total_files, 3);
+        assert_eq!(rep1.uploaded_files, 3);
+        assert_eq!(rep1.unchanged_files, 0);
+        assert_eq!(rep1.total_chunks, 4, "1 notes chunk + 3 big chunks + 0 empty");
+        assert_eq!(rep1.uploaded_chunks, 4);
+        assert_eq!(rep1.total_bytes, notes.len() as u64 + big.len() as u64);
+        assert_eq!(store.put_count(), 5, "4 file chunks + manifest");
         assert!(store.has(MANIFEST_KEY));
+        assert!(store.has(&Manifest::file_chunk_key(&sha256_hex(notes), 0)));
+        assert!(store.has(&Manifest::file_chunk_key(&sha256_hex(&big), 2)));
+        assert!(!store.has(&Manifest::file_chunk_key(&sha256_hex(b""), 0)));
         assert!(!store.has("snapshot.enc"), "no whole-snapshot object");
+        assert!(
+            !store.objects.lock().unwrap().keys().any(|k| k.starts_with("chunks/")),
+            "no disk chunk objects"
+        );
         let local = Manifest::from_json(&std::fs::read(&cfg.manifest_path).unwrap()).unwrap();
-        assert_eq!(local.chunks.len(), 3);
-        assert_eq!(local.disk_size, 3 * CHUNK_SIZE);
+        assert_eq!(local.files.len(), 3);
+        assert_eq!(local.files[0].sha256, sha256_hex(notes));
+        assert_eq!(local.files[0].mode, Some(0o644));
+        assert_eq!(local.files[1].chunks, 3);
+        assert_eq!(local.files[1].chunk_size, CHUNK_SIZE);
+        assert_eq!(local.files[2].chunks, 0);
+        assert_eq!(local.files[2].sha256, sha256_hex(b""));
         assert_eq!(local.settings, settings);
 
-        // Change a few bytes in chunk 1 (the second chunk) only.
-        let mut changed = filled(2);
-        changed[10] = 9;
-        changed[11] = 9;
-        changed[12] = 9;
-        write_snapshot(&cfg, settings, &concat(&[filled(1), changed.clone(), filled(3)]));
+        // Change one small file only.
+        let changed_notes: &[u8] = b"hello notes!";
+        write_snapshot(
+            &cfg,
+            settings,
+            &[
+                ("home/user/notes.txt", Some(0o644), changed_notes),
+                ("data/big.bin", Some(0o600), &big),
+                ("empty", None, b""),
+            ],
+        );
         let mark = store.put_count();
         let rep2 = sync_with_iterations(&store, &cfg, "pw", TEST_ITERS).unwrap();
+        assert_eq!(rep2.uploaded_files, 1);
+        assert_eq!(rep2.unchanged_files, 2);
         assert_eq!(rep2.uploaded_chunks, 1);
-        assert_eq!(rep2.unchanged_chunks, 2);
         let new_puts = store.puts_since(mark);
-        assert_eq!(new_puts.len(), 2, "one chunk + manifest: {new_puts:?}");
-        assert_eq!(new_puts[0], Manifest::chunk_key(&sha256_hex(&changed)));
+        assert_eq!(new_puts.len(), 2, "one file chunk + manifest: {new_puts:?}");
+        assert_eq!(
+            new_puts[0],
+            Manifest::file_chunk_key(&sha256_hex(changed_notes), 0)
+        );
         assert_eq!(new_puts[1], MANIFEST_KEY);
         assert!(
             rep2.bytes_uploaded < 2 * CHUNK_SIZE,
@@ -513,62 +631,118 @@ mod tests {
             rep2.bytes_uploaded
         );
         assert!(
-            rep2.message("y4y0-cloud").contains("2 of 3 chunks unchanged"),
+            rep2.message("y4y0-cloud").contains("2 of 3 files unchanged"),
             "{}",
             rep2.message("y4y0-cloud")
         );
 
-        // Restore to a fresh path; byte-identical to the current snapshot.
+        // Restore to a fresh path; the container is byte-identical and
+        // each reassembled file verifies against its single hash.
         let cfg2 = test_cfg(&dir, "restored.y4y0snap", "restored-manifest.json");
         let rep = restore_snapshot(&store, &cfg2, "pw").unwrap();
-        assert_eq!(rep.total_chunks, 3);
+        assert_eq!(rep.total_files, 3);
+        assert_eq!(rep.total_chunks, 4);
         assert_eq!(
             std::fs::read(&cfg2.snapshot_path).unwrap(),
             std::fs::read(&cfg.snapshot_path).unwrap()
         );
         assert!(cfg2.manifest_path.exists());
+        let restored = parse_snapshot(&cfg2.snapshot_path).unwrap();
+        assert_eq!(hash_file(&cfg2.snapshot_path, &restored.files[1]).unwrap(), sha256_hex(&big));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn unchanged_second_sync_uploads_only_the_manifest() {
-        let dir = tempdir("no-change");
+        let dir = tempdir("no-change-files");
         let cfg = test_cfg(&dir, "snapshot.y4y0snap", "manifest.json");
         let store = MemoryStore::new();
-        write_snapshot(&cfg, b"{}", &concat(&[filled(4), filled(5)]));
+        write_snapshot(
+            &cfg,
+            b"{}",
+            &[("a.txt", None, b"alpha"), ("b.txt", None, b"beta")],
+        );
         sync_with_iterations(&store, &cfg, "pw", TEST_ITERS).unwrap();
         let mark = store.put_count();
         let rep = sync_with_iterations(&store, &cfg, "pw", TEST_ITERS).unwrap();
+        assert_eq!(rep.uploaded_files, 0);
+        assert_eq!(rep.unchanged_files, 2);
         assert_eq!(rep.uploaded_chunks, 0);
-        assert_eq!(rep.unchanged_chunks, 2);
+        assert_eq!(store.puts_since(mark), vec![MANIFEST_KEY.to_string()]);
+        // A rename with identical contents also uploads no chunks: the
+        // file hash already names the content in the cloud.
+        write_snapshot(
+            &cfg,
+            b"{}",
+            &[("renamed.txt", None, b"alpha"), ("b.txt", None, b"beta")],
+        );
+        let mark = store.put_count();
+        let rep = sync_with_iterations(&store, &cfg, "pw", TEST_ITERS).unwrap();
+        assert_eq!(rep.uploaded_chunks, 0);
         assert_eq!(store.puts_since(mark), vec![MANIFEST_KEY.to_string()]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn duplicate_chunks_upload_once_and_restore() {
-        let dir = tempdir("dup");
+    fn large_file_splits_and_reassembles_byte_identical() {
+        let dir = tempdir("large-file");
         let cfg = test_cfg(&dir, "snapshot.y4y0snap", "manifest.json");
         let store = MemoryStore::new();
-        write_snapshot(&cfg, b"{}", &concat(&[filled(7), filled(7), filled(8)]));
+        let big = big_file();
+        write_snapshot(&cfg, b"{}", &[("big.bin", None, &big)]);
         let rep = sync_with_iterations(&store, &cfg, "pw", TEST_ITERS).unwrap();
         assert_eq!(rep.total_chunks, 3);
-        assert_eq!(rep.uploaded_chunks, 2);
+        assert_eq!(rep.uploaded_chunks, 3);
+        for i in 0..3 {
+            assert!(store.has(&Manifest::file_chunk_key(&sha256_hex(&big), i)));
+        }
         let cfg2 = test_cfg(&dir, "restored.y4y0snap", "restored-manifest.json");
         restore_snapshot(&store, &cfg2, "pw").unwrap();
+        let restored = parse_snapshot(&cfg2.snapshot_path).unwrap();
+        assert_eq!(restored.files.len(), 1);
         assert_eq!(
-            std::fs::read(&cfg2.snapshot_path).unwrap(),
-            std::fs::read(&cfg.snapshot_path).unwrap()
+            hash_file(&cfg2.snapshot_path, &restored.files[0]).unwrap(),
+            sha256_hex(&big)
         );
+        let parts: Vec<Vec<u8>> = (0..3)
+            .map(|i| read_file_chunk(&cfg2.snapshot_path, &restored.files[0], i, CHUNK_SIZE).unwrap())
+            .collect();
+        assert_eq!(parts[2].len(), 999);
+        assert_eq!(concat(&parts), big);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn identical_files_upload_their_content_once() {
+        let dir = tempdir("dup-files");
+        let cfg = test_cfg(&dir, "snapshot.y4y0snap", "manifest.json");
+        let store = MemoryStore::new();
+        write_snapshot(
+            &cfg,
+            b"{}",
+            &[("one.txt", None, b"same"), ("dir/two.txt", None, b"same")],
+        );
+        let rep = sync_with_iterations(&store, &cfg, "pw", TEST_ITERS).unwrap();
+        assert_eq!(rep.total_files, 2);
+        assert_eq!(rep.uploaded_files, 1);
+        assert_eq!(rep.uploaded_chunks, 1);
+        assert_eq!(store.put_count(), 2, "one chunk object + manifest");
+        let cfg2 = test_cfg(&dir, "restored.y4y0snap", "restored-manifest.json");
+        restore_snapshot(&store, &cfg2, "pw").unwrap();
+        let restored = parse_snapshot(&cfg2.snapshot_path).unwrap();
+        assert_eq!(restored.files.len(), 2);
+        for f in &restored.files {
+            assert_eq!(hash_file(&cfg2.snapshot_path, f).unwrap(), sha256_hex(b"same"));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn wrong_passphrase_restore_preserves_the_local_file() {
-        let dir = tempdir("wrong-pw");
+        let dir = tempdir("wrong-pw-files");
         let cfg = test_cfg(&dir, "snapshot.y4y0snap", "manifest.json");
         let store = MemoryStore::new();
-        write_snapshot(&cfg, b"{}", &filled(6));
+        write_snapshot(&cfg, b"{}", &[("a.txt", None, b"alpha")]);
         sync_with_iterations(&store, &cfg, "right", TEST_ITERS).unwrap();
         let cfg2 = test_cfg(&dir, "restored.y4y0snap", "restored-manifest.json");
         std::fs::write(&cfg2.snapshot_path, b"sentinel").unwrap();
@@ -581,25 +755,31 @@ mod tests {
     }
 
     #[test]
-    fn chunk_counter_is_stable_per_hash() {
-        let a = sha256_hex(b"chunk a");
-        let b = sha256_hex(b"chunk b");
-        assert_eq!(chunk_counter(&a), chunk_counter(&a));
-        assert_ne!(chunk_counter(&a), chunk_counter(&b));
+    fn file_chunk_nonce_is_stable_per_file_and_index() {
+        let base = [9u8; 24];
+        let a = sha256_hex(b"file a");
+        let b = sha256_hex(b"file b");
+        assert_eq!(file_chunk_nonce(&base, &a, 0), file_chunk_nonce(&base, &a, 0));
+        assert_ne!(file_chunk_nonce(&base, &a, 0), file_chunk_nonce(&base, &a, 1));
+        assert_ne!(file_chunk_nonce(&base, &a, 0), file_chunk_nonce(&base, &b, 0));
     }
 
     #[test]
-    fn passphrase_change_reuploads_every_chunk() {
-        let dir = tempdir("pw-change");
+    fn passphrase_change_reuploads_every_file_chunk() {
+        let dir = tempdir("pw-change-files");
         let cfg = test_cfg(&dir, "snapshot.y4y0snap", "manifest.json");
         let store = MemoryStore::new();
-        write_snapshot(&cfg, b"{}", &concat(&[filled(1), filled(2)]));
+        write_snapshot(
+            &cfg,
+            b"{}",
+            &[("a.txt", None, b"alpha"), ("empty", None, b"")],
+        );
         sync_with_iterations(&store, &cfg, "first passphrase", TEST_ITERS).unwrap();
-        // Same disk, new passphrase: the chunk key changes, so nothing may
-        // be treated as already-in-cloud; all chunks re-upload.
+        // Same files, new passphrase: the chunk key changes, so nothing may
+        // be treated as already-in-cloud; every chunk re-uploads.
         let rep = sync_with_iterations(&store, &cfg, "second passphrase", TEST_ITERS).unwrap();
-        assert_eq!(rep.uploaded_chunks, 2);
-        assert_eq!(rep.unchanged_chunks, 0);
+        assert_eq!(rep.uploaded_chunks, 1);
+        assert_eq!(rep.unchanged_files, 0);
         // Restore works with the new passphrase, not the old one.
         let cfg2 = test_cfg(&dir, "restored.y4y0snap", "restored-manifest.json");
         restore_snapshot(&store, &cfg2, "second passphrase").unwrap();
@@ -609,17 +789,18 @@ mod tests {
         );
         let cfg3 = test_cfg(&dir, "old-pw.y4y0snap", "old-pw-manifest.json");
         assert!(restore_snapshot(&store, &cfg3, "first passphrase").is_err());
+        assert!(!cfg3.snapshot_path.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn tampered_chunk_restore_fails_without_placing() {
-        let dir = tempdir("tamper");
+        let dir = tempdir("tamper-file");
         let cfg = test_cfg(&dir, "snapshot.y4y0snap", "manifest.json");
         let store = MemoryStore::new();
-        write_snapshot(&cfg, b"{}", &filled(6));
+        write_snapshot(&cfg, b"{}", &[("a.txt", None, b"alpha")]);
         sync_with_iterations(&store, &cfg, "pw", TEST_ITERS).unwrap();
-        let key = Manifest::chunk_key(&sha256_hex(&filled(6)));
+        let key = Manifest::file_chunk_key(&sha256_hex(b"alpha"), 0);
         store.corrupt(&key);
         let cfg2 = test_cfg(&dir, "restored.y4y0snap", "restored-manifest.json");
         assert!(restore_snapshot(&store, &cfg2, "pw").is_err());
@@ -627,4 +808,3 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
-

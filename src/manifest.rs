@@ -1,47 +1,90 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 Michael Hoyt
 
-//! The delta-sync manifest: one JSON object listing every disk chunk's
-//! SHA-256 hash in disk order, plus disk/chunk sizes and the page settings.
+//! The file-level sync manifest: one JSON object listing every file in
+//! the snapshot with ONE SHA-256 hash per file (of the whole file
+//! contents), plus the page settings JSON.
 //!
 //! Via the service the manifest object is `manifest.enc` (stored
-//! server-side under `users/<username>/manifest.enc`): the 61-byte `crypto` header
-//! (which carries a fresh per-manifest salt and base nonce, so restore can
-//! re-derive the manifest key before decrypting anything) followed by the
-//! XChaCha20-Poly1305 ciphertext of this JSON. The JSON repeats `salt_hex` /
-//! `nonce_hex` / `iterations` for the manifest key; restore checks they
-//! match the header.
+//! server-side under `users/<username>/manifest.enc`): the 61-byte
+//! `crypto` header (which carries a fresh per-manifest salt and base
+//! nonce, so restore can re-derive the manifest key before decrypting
+//! anything) followed by the XChaCha20-Poly1305 ciphertext of this JSON.
+//! The JSON repeats `salt_hex` / `nonce_hex` / `iterations` for the
+//! manifest key; restore checks they match the header. A plaintext copy
+//! of the same JSON sits next to the local snapshot (`manifest.json`)
+//! so sync knows which file hashes are already in the cloud without
+//! downloading anything.
 //!
-//! Disk chunks use a separate stable key: `chunk_salt_hex` /
+//! Layout (version 2; field order is written by `to_json` and relied on
+//! by the scoped parser below — `files` comes before `settings`):
+//!
+//! ```json
+//! {"version":2,"salt_hex":"...","nonce_hex":"...",
+//!  "chunk_salt_hex":"...","chunk_base_nonce_hex":"...",
+//!  "chunk_key_check_hex":"...","iterations":600000,"chunk_size":1048576,
+//!  "files":[{"path":"home/user/notes.txt","size":123,
+//!             "sha256":"<64 lowercase hex of the whole file>",
+//!             "chunks":1,"chunk_size":1048576,"mode":420}],
+//!  "settings":{...page settings...},"settings_hex":"<same bytes, hex>"}
+//! ```
+//!
+//! `path` is relative POSIX; `size` is in bytes; `sha256` is the file's
+//! single hash; `chunks` is ceil(size / chunk_size) (0 for an empty
+//! file); `mode` is permission bits (0..=0o7777) or `null` when the
+//! page cannot provide a mode. `settings_hex` carries the settings
+//! bytes losslessly and restore prefers it.
+//!
+//! File chunks use a separate stable key: `chunk_salt_hex` /
 //! `chunk_base_nonce_hex` are generated once (first sync) and carried in
-//! every manifest, and each chunk's nonce counter is derived from its own
-//! hash. A chunk therefore stays decryptable across syncs that do not
-//! re-upload it — a fresh key per sync could not decrypt chunks uploaded
-//! by earlier syncs. Both keys still cost one PBKDF2 derivation per sync
-//! (never per chunk). `chunk_key_check_hex` fingerprints the chunk key so
-//! a passphrase change forces a full re-upload instead of silently
-//! keeping undecryptable chunks.
-//! A plaintext copy of the same JSON sits next to the local snapshot
-//! (`manifest.json`) so sync knows which chunk hashes are already in the
-//! cloud without downloading anything.
+//! every manifest. Each chunk's nonce is derived from its file hash and
+//! chunk index (see `delta.rs`), so a chunk stays decryptable across
+//! syncs that do not re-upload it — a fresh key per sync could not
+//! decrypt chunks uploaded by earlier syncs. Both keys still cost one
+//! PBKDF2 derivation per sync (never per chunk). `chunk_key_check_hex`
+//! fingerprints the chunk key so a passphrase change forces a full
+//! re-upload instead of silently keeping undecryptable chunks.
 //!
-//! Chunk objects live at `chunks/<sha256-hex>` (server-side:
-//! `users/<username>/chunks/<sha256-hex>`) and hold only ciphertext.
-//! The JSON is hand-rolled (no serde dependency, for the size budget):
-//! `settings` is embedded verbatim, and `settings_hex` carries the exact
-//! same bytes losslessly (restore prefers the hex form). Parsing runs on
-//! authenticated plaintext only (a decrypted manifest, or the local copy
-//! the app itself wrote), never on unauthenticated cloud input.
+//! Chunk objects live at `files/<file-sha256-hex>/<index>` (server-side:
+//! `users/<username>/files/<file-sha256-hex>/<index>`) and hold only
+//! ciphertext. Chunks are sequential fixed-size transfer pieces of one
+//! file; they are not content-addressed by their own hash and are not
+//! deduplicated across files. The JSON is hand-rolled (no serde
+//! dependency, for the size budget), as before. Parsing runs on
+//! authenticated plaintext only (a decrypted manifest, or the local
+//! copy the app itself wrote), never on unauthenticated cloud input.
 
+use std::collections::HashSet;
+
+use crate::service::json_escape;
+use crate::snapshot::{chunk_count, validate_relative_path, MODE_MAX};
 use crate::util::{hex_decode, hex_encode, Res};
 
 pub const CHUNK_SIZE: u64 = 1 << 20;
 pub const MANIFEST_KEY: &str = "manifest.enc";
-pub const CHUNK_PREFIX: &str = "chunks/";
+pub const FILE_PREFIX: &str = "files/";
+pub const MANIFEST_VERSION: u64 = 2;
 /// Reserved chunk-nonce counter for the manifest object itself. The
-/// manifest base nonce is fresh per sync and disk chunk counters are
+/// manifest base nonce is fresh per sync and file-chunk nonces are
 /// hash-derived, so manifest and chunk nonces do not collide.
 pub const MANIFEST_NONCE_COUNTER: u64 = u64::MAX;
+
+/// One file in the snapshot: the contract the page and the app share.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FileEntry {
+    /// Relative POSIX path (`home/user/notes.txt`).
+    pub path: String,
+    /// File size in bytes.
+    pub size: u64,
+    /// ONE SHA-256 of the whole file contents, lowercase hex.
+    pub sha256: String,
+    /// Number of transfer chunks: ceil(size / chunk_size); 0 when empty.
+    pub chunks: u64,
+    /// Transfer chunk size in bytes (1 MiB; fits the service object cap).
+    pub chunk_size: u64,
+    /// Permission bits (0..=0o7777) where the page can provide them.
+    pub mode: Option<u32>,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Manifest {
@@ -51,20 +94,19 @@ pub struct Manifest {
     /// Stable chunk-encryption salt/base nonce, generated on first sync.
     pub chunk_salt: [u8; 16],
     pub chunk_base_nonce: [u8; 24],
-    /// First 8 bytes of SHA-256(chunk key); empty in pre-delta-key manifests.
+    /// First 8 bytes of SHA-256(chunk key); empty in the earliest manifests.
     pub chunk_key_check: Vec<u8>,
     pub iterations: u32,
     pub chunk_size: u64,
-    pub disk_size: u64,
     pub settings: Vec<u8>,
-    /// SHA-256 hex digest per disk chunk, in disk order (duplicates repeat).
-    pub chunks: Vec<String>,
+    /// Every file in the snapshot, in snapshot order.
+    pub files: Vec<FileEntry>,
 }
 
 impl Manifest {
-    /// Cloud key for one content-addressed chunk object.
-    pub fn chunk_key(hash: &str) -> String {
-        format!("{CHUNK_PREFIX}{hash}")
+    /// Cloud key for one transfer chunk of one file.
+    pub fn file_chunk_key(file_hash: &str, index: u64) -> String {
+        format!("{FILE_PREFIX}{file_hash}/{index}")
     }
 
     /// Serialize to the manifest JSON bytes (see module docs for the layout).
@@ -83,21 +125,31 @@ impl Manifest {
                 }
             }
         };
-        let mut chunks = String::with_capacity(self.chunks.len() * 68);
-        for (i, h) in self.chunks.iter().enumerate() {
+        let mut files = String::new();
+        for (i, f) in self.files.iter().enumerate() {
             if i > 0 {
-                chunks.push(',');
+                files.push(',');
             }
-            chunks.push('"');
-            chunks.push_str(h);
-            chunks.push('"');
+            let mode = match f.mode {
+                Some(m) => m.to_string(),
+                None => "null".to_string(),
+            };
+            files.push_str(&format!(
+                "{{\"path\":\"{}\",\"size\":{},\"sha256\":\"{}\",\"chunks\":{},\
+                 \"chunk_size\":{},\"mode\":{}}}",
+                json_escape(&f.path),
+                f.size,
+                f.sha256,
+                f.chunks,
+                f.chunk_size,
+                mode,
+            ));
         }
         let json = format!(
-            "{{\"version\":1,\"salt_hex\":\"{}\",\"nonce_hex\":\"{}\",\
+            "{{\"version\":{MANIFEST_VERSION},\"salt_hex\":\"{}\",\"nonce_hex\":\"{}\",\
              \"chunk_salt_hex\":\"{}\",\"chunk_base_nonce_hex\":\"{}\",\
              \"chunk_key_check_hex\":\"{}\",\"iterations\":{},\
-             \"chunk_size\":{},\"disk_size\":{},\"settings\":{},\"settings_hex\":\"{}\",\
-             \"chunks\":[{}]}}\n",
+             \"chunk_size\":{},\"files\":[{}],\"settings\":{},\"settings_hex\":\"{}\"}}\n",
             hex_encode(&self.salt),
             hex_encode(&self.base_nonce),
             hex_encode(&self.chunk_salt),
@@ -105,10 +157,9 @@ impl Manifest {
             hex_encode(&self.chunk_key_check),
             self.iterations,
             self.chunk_size,
-            self.disk_size,
+            files,
             settings_part,
             hex_encode(&self.settings),
-            chunks,
         );
         Ok(json.into_bytes())
     }
@@ -117,6 +168,12 @@ impl Manifest {
     pub fn from_json(bytes: &[u8]) -> Res<Manifest> {
         let text = std::str::from_utf8(bytes)
             .map_err(|_| "corrupt manifest (not valid UTF-8 JSON)".to_string())?;
+        let version = number_field(text, "version")?;
+        if version != MANIFEST_VERSION {
+            return Err(format!(
+                "unsupported cloud manifest version {version} (expected {MANIFEST_VERSION}, file-level)"
+            ));
+        }
         let salt_hex = string_field(text, "salt_hex")?;
         let salt_bytes = hex_decode(&salt_hex)
             .map_err(|e| format!("corrupt manifest (salt_hex: {e})"))?;
@@ -133,8 +190,8 @@ impl Manifest {
             return Err("corrupt manifest (nonce_hex is not 24 bytes)".into());
         }
         base_nonce.copy_from_slice(&nonce_bytes);
-        // Stable chunk-key material; absent in the earliest manifests, where
-        // it fell back to the header salt/nonce.
+        // Stable chunk-key material; generated on first sync and carried
+        // in every manifest after that.
         let mut chunk_salt = salt;
         if let Ok(hex) = string_field(text, "chunk_salt_hex") {
             let bytes = hex_decode(&hex)
@@ -164,20 +221,17 @@ impl Manifest {
             return Err(format!("corrupt manifest (implausible iterations {iterations})"));
         }
         let chunk_size = number_field(text, "chunk_size")?;
-        let disk_size = number_field(text, "disk_size")?;
-        let settings_hex = string_field(text, "settings_hex").unwrap_or_default();
+        // `files` is parsed before `settings`; the tail search below starts
+        // after the files array so a path can never shadow a settings key.
+        let (files, files_end) = files_field(text)?;
+        let tail = &text[files_end.min(text.len())..];
+        let settings_hex = string_field(tail, "settings_hex").unwrap_or_default();
         let settings = if !settings_hex.is_empty() {
             hex_decode(&settings_hex)
                 .map_err(|e| format!("corrupt manifest (settings_hex: {e})"))?
         } else {
-            settings_value(text)?
+            settings_value(tail)?
         };
-        let chunks = chunks_field(text)?;
-        for h in &chunks {
-            if h.len() != 64 || hex_decode(h).map(|v| v.len()) != Ok(32) {
-                return Err(format!("corrupt manifest (bad chunk hash {h:?})"));
-            }
-        }
         Ok(Manifest {
             salt,
             base_nonce,
@@ -186,9 +240,8 @@ impl Manifest {
             chunk_key_check,
             iterations,
             chunk_size,
-            disk_size,
             settings,
-            chunks,
+            files,
         })
     }
 }
@@ -228,15 +281,30 @@ fn scan_string(text: &str, start: usize) -> Res<(String, usize)> {
                     .get(i + 1)
                     .ok_or_else(|| "corrupt manifest (unterminated escape)".to_string())?;
                 match e {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
                     b'n' => out.push('\n'),
                     b't' => out.push('\t'),
                     b'r' => out.push('\r'),
-                    other => out.push(other as char),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000c}'),
+                    b'u' => {
+                        let (cp, next) = scan_unicode_escape(text, i + 2)?;
+                        out.push(char::from_u32(cp).unwrap_or('\u{fffd}'));
+                        i = next;
+                        continue;
+                    }
+                    other => {
+                        return Err(format!(
+                            "corrupt manifest (bad escape \\{} in a string)",
+                            other as char
+                        ))
+                    }
                 }
                 i += 2;
             }
             _ => {
-                // Copy one UTF-8 char verbatim.
                 let ch_len = utf8_len(bytes[i]);
                 let end = (i + ch_len).min(bytes.len());
                 out.push_str(&text[i..end]);
@@ -245,6 +313,36 @@ fn scan_string(text: &str, start: usize) -> Res<(String, usize)> {
         }
     }
     Err("corrupt manifest (unterminated JSON string)".into())
+}
+
+/// Parse the 4 hex digits of a `\uXXXX` escape at `start` (just past the
+/// 'u'), resolving a surrogate pair when one follows. Returns the code
+/// point and the index just past the escape(s).
+fn scan_unicode_escape(text: &str, start: usize) -> Res<(u32, usize)> {
+    let read4 = |at: usize| -> Res<u32> {
+        let hex = text
+            .get(at..at + 4)
+            .ok_or_else(|| "corrupt manifest (unterminated \\u escape)".to_string())?;
+        u32::from_str_radix(hex, 16)
+            .map_err(|_| "corrupt manifest (bad \\u escape)".to_string())
+    };
+    let first = read4(start)?;
+    let next = start + 4;
+    if (0xD800..0xDC00).contains(&first) {
+        // High surrogate: a `\uDC00`..`\uDFFF` low surrogate should follow.
+        if text.as_bytes().get(next) == Some(&b'\\')
+            && text.as_bytes().get(next + 1) == Some(&b'u')
+        {
+            if let Ok(low) = read4(next + 2) {
+                if (0xDC00..0xE000).contains(&low) {
+                    let cp = 0x1_0000 + ((first - 0xD800) << 10) + (low - 0xDC00);
+                    return Ok((cp, next + 6));
+                }
+            }
+        }
+        return Ok((0xFFFD, next));
+    }
+    Ok((first, next))
 }
 
 fn utf8_len(b: u8) -> usize {
@@ -329,27 +427,127 @@ fn settings_value(text: &str) -> Res<Vec<u8>> {
     }
 }
 
-fn chunks_field(text: &str) -> Res<Vec<String>> {
-    let start = value_start(text, "chunks")?;
+/// Index just past the JSON object opening at `start` ('{'), respecting
+/// strings and escapes. File entries are flat, but the scan stays honest.
+fn scan_object(text: &str, start: usize) -> Res<usize> {
+    let bytes = text.as_bytes();
+    if bytes.get(start) != Some(&b'{') {
+        return Err("corrupt manifest (expected a file object)".into());
+    }
+    let mut depth: i32 = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (off, &b) in bytes[start..].iter().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok(start + off + 1);
+                }
+                if depth < 0 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    Err("corrupt manifest (unterminated file object)".into())
+}
+
+/// The `mode` field of one file object: `null` or absent means unknown.
+fn mode_field(obj: &str) -> Res<Option<u32>> {
+    let start = match value_start(obj, "mode") {
+        Ok(s) => s,
+        Err(_) => return Ok(None),
+    };
+    if obj[start..].starts_with("null") {
+        return Ok(None);
+    }
+    let mode = u32::try_from(number_field(obj, "mode")?)
+        .map_err(|_| "corrupt manifest (mode out of range)".to_string())?;
+    if mode > MODE_MAX {
+        return Err(format!("corrupt manifest (mode {mode} is not permission bits)"));
+    }
+    Ok(Some(mode))
+}
+
+/// Parse one file object. `path` is the first field `to_json` writes, so
+/// it is read first and every later field is searched for only in the
+/// remainder — a path containing `"size"` etc. can never shadow a field.
+fn parse_file_entry(obj: &str) -> Res<FileEntry> {
+    let path_start = value_start(obj, "path")?;
+    let (path, after_path) = scan_string(obj, path_start)?;
+    validate_relative_path(&path).map_err(|e| format!("corrupt manifest ({e})"))?;
+    let rest = &obj[after_path..];
+    let size = number_field(rest, "size")?;
+    let sha256 = string_field(rest, "sha256")?;
+    let chunks = number_field(rest, "chunks")?;
+    let chunk_size = number_field(rest, "chunk_size")?;
+    let mode = mode_field(rest)?;
+    if sha256.len() != 64 || hex_decode(&sha256).map(|v| v.len()) != Ok(32) {
+        return Err(format!("corrupt manifest (bad file hash for {path:?})"));
+    }
+    if chunk_size == 0 {
+        return Err(format!("corrupt manifest (zero chunk size for {path:?})"));
+    }
+    if chunks != chunk_count(size, chunk_size) {
+        return Err(format!(
+            "corrupt manifest (chunk count {chunks} does not match size {size} \
+             and chunk size {chunk_size} for {path:?})"
+        ));
+    }
+    Ok(FileEntry {
+        path,
+        size,
+        sha256,
+        chunks,
+        chunk_size,
+        mode,
+    })
+}
+
+/// The `files` array and the index just past its ']'.
+fn files_field(text: &str) -> Res<(Vec<FileEntry>, usize)> {
+    let start = value_start(text, "files")?;
     let bytes = text.as_bytes();
     if bytes.get(start) != Some(&b'[') {
-        return Err("corrupt manifest (\"chunks\" is not an array)".into());
+        return Err("corrupt manifest (\"files\" is not an array)".into());
     }
     let mut out = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     let mut i = start + 1;
     loop {
         while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
             i += 1;
         }
         if i >= bytes.len() {
-            return Err("corrupt manifest (unterminated chunks array)".into());
+            return Err("corrupt manifest (unterminated files array)".into());
         }
         if bytes[i] == b']' {
-            return Ok(out);
+            return Ok((out, i + 1));
         }
-        let (s, next) = scan_string(text, i)?;
-        out.push(s);
-        i = next;
+        let end = scan_object(text, i)?;
+        let entry = parse_file_entry(&text[i..end])?;
+        if !seen.insert(entry.path.clone()) {
+            return Err(format!(
+                "corrupt manifest (duplicate file path {:?})",
+                entry.path
+            ));
+        }
+        out.push(entry);
+        i = end;
     }
 }
 
@@ -367,9 +565,33 @@ mod tests {
             chunk_key_check: vec![1, 2, 3],
             iterations: 600_000,
             chunk_size: CHUNK_SIZE,
-            disk_size: 999,
             settings: b"{\"note\":\"brace } and \\\"quote\\\"\",\"n\":[1,{\"x\":2}]}".to_vec(),
-            chunks: vec![sha256_hex(b"a"), sha256_hex(b"b"), sha256_hex(b"a")],
+            files: vec![
+                FileEntry {
+                    path: "home/user/notes.txt".to_string(),
+                    size: 5,
+                    sha256: sha256_hex(b"hello"),
+                    chunks: 1,
+                    chunk_size: CHUNK_SIZE,
+                    mode: Some(0o644),
+                },
+                FileEntry {
+                    path: "data/big.bin".to_string(),
+                    size: 2 * CHUNK_SIZE + 7,
+                    sha256: sha256_hex(b"big"),
+                    chunks: 3,
+                    chunk_size: CHUNK_SIZE,
+                    mode: None,
+                },
+                FileEntry {
+                    path: "empty".to_string(),
+                    size: 0,
+                    sha256: sha256_hex(b""),
+                    chunks: 0,
+                    chunk_size: CHUNK_SIZE,
+                    mode: Some(0o600),
+                },
+            ],
         }
     }
 
@@ -378,9 +600,15 @@ mod tests {
         let m = sample();
         let json = m.to_json().unwrap();
         let text = String::from_utf8(json.clone()).unwrap();
+        assert!(text.contains("\"version\":2"), "{text}");
         assert!(text.contains("\"chunk_size\":1048576"), "{text}");
-        assert!(text.contains("\"disk_size\":999"), "{text}");
-        assert!(text.contains(&sha256_hex(b"a")), "{text}");
+        assert!(text.contains("\"path\":\"home/user/notes.txt\""), "{text}");
+        assert!(text.contains("\"sha256\":\""), "{text}");
+        assert!(text.contains("\"chunks\":3"), "{text}");
+        assert!(text.contains("\"mode\":420"), "{text}");
+        assert!(text.contains("\"mode\":null"), "{text}");
+        assert!(!text.contains("\"chunks\":["), "no disk chunk array: {text}");
+        assert!(!text.contains("disk_size"), "no disk size: {text}");
         let back = Manifest::from_json(&json).unwrap();
         assert_eq!(back, m);
     }
@@ -391,8 +619,14 @@ mod tests {
         m.settings = b"  {\"a\":1}\n".to_vec();
         assert_eq!(Manifest::from_json(&m.to_json().unwrap()).unwrap(), m);
         m.settings = Vec::new();
-        m.chunks = Vec::new();
-        m.disk_size = 0;
+        m.files = Vec::new();
+        assert_eq!(Manifest::from_json(&m.to_json().unwrap()).unwrap(), m);
+    }
+
+    #[test]
+    fn quoted_and_unicode_paths_roundtrip() {
+        let mut m = sample();
+        m.files[0].path = "usér/\"size\" notes.txt".to_string();
         assert_eq!(Manifest::from_json(&m.to_json().unwrap()).unwrap(), m);
     }
 
@@ -400,11 +634,23 @@ mod tests {
     fn corrupt_manifests_fail() {
         let good = sample().to_json().unwrap();
         let text = String::from_utf8(good).unwrap();
-        // Bad chunk hash.
-        let bad = text.replace(&sha256_hex(b"a"), "zz");
+        // Bad file hash.
+        let bad = text.replace(&sha256_hex(b"hello"), "zz");
         assert!(Manifest::from_json(bad.as_bytes()).is_err());
         // Missing salt.
         let bad = text.replace("salt_hex", "salt_hez");
+        assert!(Manifest::from_json(bad.as_bytes()).is_err());
+        // Old version 1 manifest.
+        let bad = text.replace("\"version\":2", "\"version\":1");
+        assert!(Manifest::from_json(bad.as_bytes()).is_err());
+        // Chunk count that does not match size.
+        let bad = text.replace("\"chunks\":3", "\"chunks\":4");
+        assert!(Manifest::from_json(bad.as_bytes()).is_err());
+        // Mode above permission bits.
+        let bad = text.replace("\"mode\":420", "\"mode\":33188");
+        assert!(Manifest::from_json(bad.as_bytes()).is_err());
+        // Absolute path.
+        let bad = text.replace("home/user/notes.txt", "/home/user/notes.txt");
         assert!(Manifest::from_json(bad.as_bytes()).is_err());
         // Not JSON at all.
         assert!(Manifest::from_json(b"not json").is_err());
@@ -412,10 +658,22 @@ mod tests {
     }
 
     #[test]
-    fn chunk_keys_are_content_addressed() {
+    fn duplicate_paths_fail() {
+        let mut m = sample();
+        m.files.push(m.files[0].clone());
+        assert!(Manifest::from_json(&m.to_json().unwrap()).is_err());
+    }
+
+    #[test]
+    fn file_chunk_keys_are_file_hash_plus_index() {
+        let hash = sha256_hex(b"abc");
         assert_eq!(
-            Manifest::chunk_key(&sha256_hex(b"abc")),
-            "chunks/ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+            Manifest::file_chunk_key(&hash, 0),
+            "files/ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad/0"
+        );
+        assert_eq!(
+            Manifest::file_chunk_key(&hash, 12),
+            format!("files/{hash}/12")
         );
     }
 }

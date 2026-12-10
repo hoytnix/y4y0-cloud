@@ -11,8 +11,8 @@
 //! storage request. The service maps each request into the signed-in
 //! user's own prefix (`users/<username>/...`) in the shared bucket,
 //! so this client only names short keys: `manifest.enc` and
-//! `chunks/<sha256-hex>`. Bodies are ciphertext only (see `delta.rs`);
-//! the sync passphrase never leaves this machine.
+//! `files/<file-sha256-hex>/<index>`. Bodies are ciphertext only (see
+//! `delta.rs`); the sync passphrase never leaves this machine.
 //!
 //! HTTP is hand-rolled JSON over ureq (system TLS): small request and
 //! response helpers instead of a JSON dependency, for the size budget.
@@ -25,7 +25,7 @@ use crate::prompt;
 use crate::util::{now_unix, Res};
 
 /// Minimal object storage delta sync needs: put/get one whole object.
-/// Chunk objects are at most one 1 MiB chunk plus tag; the manifest is small.
+/// Chunk objects are at most one 1 MiB file chunk plus tag; the manifest is small.
 pub trait ObjectStore {
     fn put(&self, key: &str, bytes: &[u8]) -> Res<()>;
     fn get(&self, key: &str) -> Res<Vec<u8>>;
@@ -748,27 +748,47 @@ mod tests {
         let mut mock = MockService::start(HashMap::new());
         let cfg = mock_cfg(&dir, &mock.url.clone());
         let store = ServiceStore::new(&mock.url, MOCK_TOKEN);
-        let filled = |b: u8| vec![b; CHUNK_SIZE as usize];
-        let concat = |chunks: &[Vec<u8>]| chunks.iter().flat_map(|c| c.iter().copied()).collect::<Vec<u8>>();
+        // One small file and one file larger than one 1 MiB chunk.
+        let big: Vec<u8> = (0..(CHUNK_SIZE + 123)).map(|i| (i % 251) as u8).collect();
         std::fs::write(
             &cfg.snapshot_path,
-            build_snapshot_bytes(b"{}", &concat(&[filled(1), filled(2), filled(3)])),
+            build_snapshot_bytes(
+                b"{}",
+                &[
+                    ("notes.txt", Some(0o644), b"alpha".as_slice()),
+                    ("big.bin", None, &big),
+                ],
+            ),
         )
         .unwrap();
 
         let rep1 = sync_with_iterations(&store, &cfg, "pw", 1_000).unwrap();
-        assert_eq!(rep1.uploaded_chunks, 3);
-        assert_eq!(mock.put_count(), 4, "3 chunks + manifest over HTTP");
+        assert_eq!(rep1.uploaded_files, 2);
+        assert_eq!(rep1.uploaded_chunks, 3, "1 notes chunk + 2 big chunks");
+        assert_eq!(mock.put_count(), 4, "3 file chunks + manifest over HTTP");
+        assert!(
+            mock.objects
+                .lock()
+                .unwrap()
+                .keys()
+                .any(|k| k.starts_with("files/") && k.ends_with("/1")),
+            "big file's second chunk stored under files/<file-hash>/1"
+        );
 
-        let mut changed = filled(2);
-        changed[10] = 9;
         std::fs::write(
             &cfg.snapshot_path,
-            build_snapshot_bytes(b"{}", &concat(&[filled(1), changed, filled(3)])),
+            build_snapshot_bytes(
+                b"{}",
+                &[
+                    ("notes.txt", Some(0o644), b"alpha!".as_slice()),
+                    ("big.bin", None, &big),
+                ],
+            ),
         )
         .unwrap();
         let rep2 = sync_with_iterations(&store, &cfg, "pw", 1_000).unwrap();
-        assert_eq!(rep2.uploaded_chunks, 1, "second sync uploads only the changed chunk");
+        assert_eq!(rep2.uploaded_files, 1, "second sync uploads only the changed file");
+        assert_eq!(rep2.uploaded_chunks, 1);
         assert_eq!(mock.put_count(), 6, "one chunk + manifest more");
 
         let cfg2 = Config {
