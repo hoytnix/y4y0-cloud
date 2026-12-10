@@ -138,9 +138,11 @@ jobs:
       - name: Verify the package and install it
         run: |
           DEB="dist/y4y0-cloud_${VERSION}_arm64.deb"
-          dpkg-deb --info "$DEB" | grep -qx " Architecture: arm64"
-          dpkg-deb --info "$DEB" | grep -qx " Version: $VERSION"
-          dpkg-deb --contents "$DEB" | grep -q "./usr/bin/y4y0-cloud"
+          dpkg-deb --info "$DEB" > /tmp/deb-info.txt
+          grep -qx " Architecture: arm64" /tmp/deb-info.txt
+          grep -qx " Version: $VERSION" /tmp/deb-info.txt
+          dpkg-deb --contents "$DEB" > /tmp/deb-contents.txt
+          grep -q "./usr/bin/y4y0-cloud" /tmp/deb-contents.txt
           sudo apt-get install -y "./$DEB"
           file /usr/bin/y4y0-cloud | grep -q "ARM aarch64"
           /usr/bin/y4y0-cloud --version | grep -qx "y4y0-cloud $VERSION"
