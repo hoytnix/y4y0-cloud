@@ -41,16 +41,31 @@ fn escape_applescript(s: &str) -> String {
         .replace('\r', " ")
 }
 
+/// AppleScript for the input dialog. It returns only the typed text
+/// (`text returned of (...)`), never the whole dialog record, so the
+/// result does not depend on how osascript prints a record. `hidden`
+/// masks the answer, for passwords and passphrases.
+#[cfg(target_os = "macos")]
+fn dialog_script(prompt_text: &str, hidden: bool) -> String {
+    let hidden_part = if hidden { "with hidden answer " } else { "" };
+    format!(
+        "text returned of (display dialog \"{}\" {hidden_part}default answer \"\" \
+         buttons {{\"Cancel\", \"OK\"}} default button \"OK\")",
+        escape_applescript(prompt_text)
+    )
+}
+
+/// Typed text from osascript stdout: the text plus a trailing newline.
+#[cfg(target_os = "macos")]
+fn dialog_output(stdout: &str) -> String {
+    stdout.trim_end_matches(['\r', '\n']).to_string()
+}
+
 /// Show an input dialog via osascript and return the typed text
 /// (`hidden` masks the answer, for passwords and passphrases).
 #[cfg(target_os = "macos")]
 fn dialog_text(prompt_text: &str, hidden: bool) -> Res<String> {
-    let hidden_part = if hidden { "with hidden answer " } else { "" };
-    let script = format!(
-        "display dialog \"{}\" {hidden_part}default answer \"\" \
-         buttons {{\"Cancel\", \"OK\"}} default button \"OK\"",
-        escape_applescript(prompt_text)
-    );
+    let script = dialog_script(prompt_text, hidden);
     let out = std::process::Command::new("/usr/bin/osascript")
         .arg("-e")
         .arg(&script)
@@ -63,16 +78,7 @@ fn dialog_text(prompt_text: &str, hidden: bool) -> Res<String> {
         }
         return Err(format!("input dialog failed: {err}"));
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let raw = text
-        .trim_end_matches(['\r', '\n'])
-        .strip_prefix("text returned:")
-        .unwrap_or(text.trim_end())
-        .split(", button returned:")
-        .next()
-        .unwrap_or("")
-        .to_string();
-    Ok(raw)
+    Ok(dialog_output(&String::from_utf8_lossy(&out.stdout)))
 }
 
 /// Read an input line for non-macOS: `/dev/tty`, line based. The
@@ -184,5 +190,50 @@ pub fn show_success(message: &str) {
             .arg("-e")
             .arg(script)
             .status();
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dialog_script_returns_only_the_typed_text() {
+        let script = dialog_script("Enter your y4y0 Cloud username:", false);
+        assert!(
+            script.starts_with("text returned of (display dialog "),
+            "got: {script}"
+        );
+        assert!(
+            script.ends_with("default button \"OK\")"),
+            "got: {script}"
+        );
+        assert!(!script.contains("with hidden answer"), "got: {script}");
+    }
+
+    #[test]
+    fn dialog_script_hidden_masks_the_answer() {
+        let script = dialog_script("Enter your y4y0 Cloud passphrase:", true);
+        assert!(
+            script.starts_with("text returned of (display dialog "),
+            "got: {script}"
+        );
+        assert!(
+            script.contains("with hidden answer default answer"),
+            "got: {script}"
+        );
+    }
+
+    #[test]
+    fn dialog_output_is_the_typed_text_verbatim() {
+        assert_eq!(dialog_output("oloty\n"), "oloty");
+        // Record fragments inside the typed text stay part of the text.
+        assert_eq!(
+            dialog_output("a, button returned:b\n"),
+            "a, button returned:b"
+        );
+        assert_eq!(dialog_output("text returned:x\n"), "text returned:x");
+        assert_eq!(dialog_output("\n"), "");
+        assert_eq!(dialog_output("  spaced  \r\n"), "  spaced  ");
     }
 }
