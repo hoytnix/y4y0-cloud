@@ -404,6 +404,16 @@ struct OpOutcome {
     service_url: String,
 }
 
+/// Message shown when no system tray can be created (headless host
+/// with no desktop session): point at the CLI flags instead of
+/// surfacing the tray backend error.
+fn no_tray_message() -> String {
+    format!(
+        "y4y0-cloud: no system tray is available in this environment, so the \
+         tray icon was not created. Use the command-line flags instead:\n\n{USAGE}"
+    )
+}
+
 /// Run the tray app until Quit. On macOS this finishes launching the
 /// NSApplication and pumps its event queue in 100 ms slices (the same
 /// nextEventMatchingMask/sendEvent/updateWindows cycle `[NSApp run]` uses)
@@ -484,9 +494,12 @@ fn tray_main() -> i32 {
         .build()
     {
         Ok(t) => t,
-        Err(e) => {
-            eprintln!("y4y0-cloud: cannot create the system tray icon: {e}");
-            return 1;
+        Err(_) => {
+            // No tray here (e.g. a headless guest with no D-Bus session
+            // bus): the CLI flags are the interface, so show usage
+            // instead of failing on the tray backend error.
+            eprintln!("{}", no_tray_message());
+            return 0;
         }
     };
     #[cfg(target_os = "macos")]
@@ -704,4 +717,20 @@ fn main() {
         }
     };
     std::process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_tray_message_points_at_cli_flags_without_dbus_error() {
+        let text = no_tray_message();
+        assert!(text.contains("no system tray is available in this environment"));
+        for flag in ["--sync", "--restore", "--check", "--login", "--logout"] {
+            assert!(text.contains(flag), "missing {flag}");
+        }
+        assert!(!text.contains("cannot create the system tray icon"));
+        assert!(!text.contains("D-Bus connection error"));
+    }
 }
