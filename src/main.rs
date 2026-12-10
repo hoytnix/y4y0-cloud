@@ -7,11 +7,13 @@
 //! encrypted with a passphrase. The service (username/password accounts, Worker + D1 in
 //! `~/Dev/y4y0-cloud-service`) mediates access to the shared private R2
 //! bucket server-side; this app never holds R2 credentials and only
-//! ever sends ciphertext. Sync is manual only: "Sync to cloud" uploads,
-//! "Restore from cloud" downloads. There is no background sync.
+//! ever sends ciphertext. Sync is manual only: "Sync to cloud" uploads
+//! (then cleans up orphaned chunks), "Restore from cloud" downloads, and
+//! "Clean up cloud storage" frees orphaned chunks on demand. There is no
+//! background sync.
 //!
 //! Run with no arguments for the tray icon. The `--sync`, `--restore`,
-//! `--login`, `--logout`, and `--check` flags run the same operations
+//! `--cleanup`, `--login`, `--logout`, and `--check` flags run the same operations
 //! from a terminal (useful for setup checks and scripts); they change
 //! nothing about the tray behavior.
 
@@ -30,7 +32,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use config::{clear_session, load_session, load_state, save_state, status_text, Config};
-use delta::{restore_snapshot, sync_snapshot, RestoreReport, SyncReport};
+use delta::{cleanup_cloud, restore_snapshot, sync_snapshot, CleanupReport, RestoreReport, SyncReport};
 use service::{ensure_session, ServiceStore};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIconBuilder, TrayIconEvent};
@@ -41,9 +43,10 @@ const USAGE: &str = "\
 y4y0-cloud — manual tray sync of the y4y0 snapshot via the y4y0 Cloud service
 
 USAGE:
-  y4y0-cloud            Run in the system tray (menu: Sync / Restore / Sign out / Quit)
-  y4y0-cloud --sync     Upload only the files that changed (file-level delta sync)
+  y4y0-cloud            Run in the system tray (menu: Sync / Restore / Clean up / Sign out / Quit)
+  y4y0-cloud --sync     Upload only the files that changed (file-level delta sync), then clean up orphans
   y4y0-cloud --restore  Download the manifest and file chunks, reassemble the snapshot
+  y4y0-cloud --cleanup  Delete cloud objects the manifest no longer references (frees quota)
   y4y0-cloud --login    Sign in to the service and store the session token
   y4y0-cloud --logout   Revoke the stored session and sign out locally
   y4y0-cloud --check    Show service sign-in state and snapshot settings (secrets hidden)
@@ -66,6 +69,7 @@ CONFIGURATION:
 enum Op {
     Sync,
     Restore,
+    Cleanup,
     SignOut,
 }
 
@@ -74,6 +78,7 @@ impl Op {
         match self {
             Op::Sync => "sync",
             Op::Restore => "restore",
+            Op::Cleanup => "cleanup",
             Op::SignOut => "signout",
         }
     }
@@ -81,6 +86,7 @@ impl Op {
         match self {
             Op::Sync => "Syncing to cloud…",
             Op::Restore => "Restoring from cloud…",
+            Op::Cleanup => "Cleaning up cloud storage…",
             Op::SignOut => "Signing out…",
         }
     }
@@ -88,6 +94,7 @@ impl Op {
         match result {
             OpResult::Sync(report) => report.message(who),
             OpResult::Restore(report) => report.message(who),
+            OpResult::Cleanup(report) => report.message(who),
             OpResult::SignedOut(username) => {
                 if username.is_empty() {
                     "Signed out of the y4y0 Cloud service.".to_string()
@@ -102,6 +109,7 @@ impl Op {
 enum OpResult {
     Sync(SyncReport),
     Restore(RestoreReport),
+    Cleanup(CleanupReport),
     /// The account that was signed out (empty when none was stored).
     SignedOut(String),
 }
@@ -161,6 +169,7 @@ fn run_op(op: Op, cfg: &Config) -> Res<OpResult> {
     let result = match op {
         Op::Sync => sync_snapshot(&store, cfg, &passphrase).map(OpResult::Sync),
         Op::Restore => restore_snapshot(&store, cfg, &passphrase).map(OpResult::Restore),
+        Op::Cleanup => cleanup_cloud(&store, &passphrase).map(OpResult::Cleanup),
         Op::SignOut => unreachable!("sign-out handled above"),
     };
     match result {
@@ -421,6 +430,11 @@ fn tray_main() -> i32 {
         .text("Restore from cloud")
         .enabled(true)
         .build();
+    let cleanup_item = MenuItem::builder()
+        .id(MenuId::new("cleanup"))
+        .text("Clean up cloud storage")
+        .enabled(true)
+        .build();
     let signout_item = MenuItem::builder()
         .id(MenuId::new("signout"))
         .text("Sign out")
@@ -434,7 +448,7 @@ fn tray_main() -> i32 {
 
     let menu = Menu::new();
     let sep = PredefinedMenuItem::separator();
-    for item in [&status_item, &sync_item, &restore_item, &signout_item] {
+    for item in [&status_item, &sync_item, &restore_item, &cleanup_item, &signout_item] {
         if let Err(e) = menu.append(item) {
             eprintln!("y4y0-cloud: cannot build the tray menu: {e}");
             return 1;
@@ -515,9 +529,10 @@ fn tray_main() -> i32 {
             eprintln!("y4y0-cloud: menu event {}", event.id().0);
             match event.id().0.as_str() {
                 "quit" => return 0,
-                "sync" | "restore" | "signout" => {
+                "sync" | "restore" | "cleanup" | "signout" => {
                     let op = match event.id().0.as_str() {
                         "sync" => Op::Sync,
+                        "cleanup" => Op::Cleanup,
                         "signout" => Op::SignOut,
                         _ => Op::Restore,
                     };
@@ -671,6 +686,7 @@ fn main() {
         [] => tray_main(),
         [a] if a == "--sync" => cli_op(Op::Sync),
         [a] if a == "--restore" => cli_op(Op::Restore),
+        [a] if a == "--cleanup" => cli_op(Op::Cleanup),
         [a] if a == "--login" => cli_login(),
         [a] if a == "--logout" => cli_logout(),
         [a] if a == "--check" => cli_check(),

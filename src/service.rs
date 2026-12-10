@@ -24,11 +24,24 @@ use crate::config::{load_session, save_session, Config, Session};
 use crate::prompt;
 use crate::util::{now_unix, Res};
 
-/// Minimal object storage delta sync needs: put/get one whole object.
+/// One object in a cloud listing: its client-visible key and size.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ListedObject {
+    pub key: String,
+    pub size: u64,
+}
+
+/// Minimal object storage delta sync needs: put/get one whole object,
+/// list the signed-in user's objects, and delete one object (cleanup).
 /// Chunk objects are at most one 1 MiB file chunk plus tag; the manifest is small.
 pub trait ObjectStore {
     fn put(&self, key: &str, bytes: &[u8]) -> Res<()>;
     fn get(&self, key: &str) -> Res<Vec<u8>>;
+    /// Every object under the signed-in user's prefix, following the
+    /// service's list pagination.
+    fn list(&self) -> Res<Vec<ListedObject>>;
+    /// Delete one object; deleting an absent key is not an error.
+    fn delete(&self, key: &str) -> Res<()>;
 }
 
 /// Percent-encode one path segment (RFC 3986 unreserved characters pass through).
@@ -196,6 +209,131 @@ pub(crate) fn json_number_field(body: &str, key: &str) -> Option<u64> {
         }
     }
     value
+}
+
+/// Index in `body` just past `"key" :` searching from `from`.
+fn json_value_start(body: &str, from: usize, key: &str) -> Res<usize> {
+    let needle = format!("\"{key}\"");
+    let at = body[from..]
+        .find(&needle)
+        .map(|i| from + i)
+        .ok_or_else(|| format!("corrupt object list (missing \"{key}\")"))?;
+    let rest = &body[at + needle.len()..];
+    let colon = rest
+        .find(':')
+        .ok_or_else(|| format!("corrupt object list (missing ':' after \"{key}\")"))?;
+    let mut i = at + needle.len() + colon + 1;
+    while i < body.len() && body.as_bytes()[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    Ok(i)
+}
+
+/// Scan a JSON string starting at the opening quote `start`.
+fn scan_json_string(body: &str, start: usize) -> Res<(String, usize)> {
+    let bytes = body.as_bytes();
+    if bytes.get(start) != Some(&b'"') {
+        return Err("corrupt object list (expected a JSON string)".into());
+    }
+    let mut out = String::new();
+    let mut i = start + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => return Ok((out, i + 1)),
+            b'\\' => {
+                let e = *bytes
+                    .get(i + 1)
+                    .ok_or_else(|| "corrupt object list (unterminated escape)".to_string())?;
+                match e {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'n' => out.push('\n'),
+                    b't' => out.push('\t'),
+                    b'r' => out.push('\r'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000c}'),
+                    b'u' => {
+                        let hex = body
+                            .get(i + 2..i + 6)
+                            .ok_or_else(|| "corrupt object list (bad \\u escape)".to_string())?;
+                        let cp = u32::from_str_radix(hex, 16)
+                            .map_err(|_| "corrupt object list (bad \\u escape)".to_string())?;
+                        out.push(char::from_u32(cp).unwrap_or('\u{fffd}'));
+                        i += 6;
+                        continue;
+                    }
+                    other => {
+                        return Err(format!(
+                            "corrupt object list (bad escape \\{} in a string)",
+                            other as char
+                        ))
+                    }
+                }
+                i += 2;
+            }
+            _ => {
+                let ch = body[i..].chars().next().unwrap_or('\u{fffd}');
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    Err("corrupt object list (unterminated JSON string)".into())
+}
+
+/// Parse one `GET /objects` page: `{"objects":[{"key":..,"size":..},..],
+/// "truncated":bool,"cursor":".."}` into (objects, truncated, cursor).
+fn parse_object_list(body: &str) -> Res<(Vec<ListedObject>, bool, Option<String>)> {
+    let objects_at = json_value_start(body, 0, "objects")?;
+    if body.as_bytes().get(objects_at) != Some(&b'[') {
+        return Err("corrupt object list (\"objects\" is not an array)".into());
+    }
+    let mut out = Vec::new();
+    let mut pos = objects_at + 1;
+    loop {
+        // The array ends at the next ']' that precedes any further entry.
+        let close = body[pos..].find(']').map(|i| pos + i);
+        let key_at = match body[pos..].find("\"key\"") {
+            Some(i) => pos + i,
+            None => break,
+        };
+        if let Some(close) = close {
+            if close < key_at {
+                break;
+            }
+        }
+        let key_start = json_value_start(body, key_at, "key")?;
+        let (key, after_key) = scan_json_string(body, key_start)?;
+        let size_start = json_value_start(body, after_key, "size")?;
+        let mut end = size_start;
+        for &b in body.as_bytes()[size_start..].iter() {
+            if b.is_ascii_digit() {
+                end += 1;
+            } else {
+                break;
+            }
+        }
+        if end == size_start {
+            return Err("corrupt object list (\"size\" is not a number)".into());
+        }
+        let size: u64 = body[size_start..end]
+            .parse()
+            .map_err(|_| "corrupt object list (\"size\" is not a number)".to_string())?;
+        out.push(ListedObject { key, size });
+        pos = end;
+    }
+    let truncated = match json_value_start(body, pos, "truncated") {
+        Ok(s) => body[s..].starts_with("true"),
+        Err(_) => false,
+    };
+    let cursor = match json_value_start(body, 0, "cursor") {
+        Ok(s) if body.as_bytes().get(s) == Some(&b'"') => {
+            Some(scan_json_string(body, s)?.0)
+        }
+        _ => None,
+    };
+    Ok((out, truncated, cursor))
 }
 
 /// A signed-in account as returned by the service. The token is a
@@ -396,12 +534,59 @@ impl ObjectStore for ServiceStore {
             .map_err(|e| format!("cannot read the downloaded {key} object: {e}"))?;
         Ok(buf)
     }
+
+    fn list(&self) -> Res<Vec<ListedObject>> {
+        let authorization = self.require_token()?;
+        let mut out = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let mut url = format!("{}/objects?limit=1000", self.base_url);
+            if let Some(c) = &cursor {
+                url.push_str("&cursor=");
+                url.push_str(&encode_segment(c));
+            }
+            let resp = store_agent()
+                .get(&url)
+                .set("Authorization", &authorization)
+                .call()
+                .map_err(|e| http_error(e, "listing objects from the service"))?;
+            let body = resp
+                .into_string()
+                .map_err(|e| format!("cannot read the object list response: {e}"))?;
+            let (page, truncated, next_cursor) = parse_object_list(&body)?;
+            out.extend(page);
+            if !truncated {
+                return Ok(out);
+            }
+            cursor = Some(next_cursor.filter(|c| !c.is_empty()).ok_or_else(|| {
+                "corrupt object list (truncated without a cursor)".to_string()
+            })?);
+        }
+    }
+
+    fn delete(&self, key: &str) -> Res<()> {
+        let authorization = self.require_token()?;
+        match store_agent()
+            .delete(&self.object_url(key))
+            .set("Authorization", &authorization)
+            .call()
+        {
+            Ok(_) => Ok(()),
+            // Already gone is the goal cleanup is aiming for.
+            Err(ureq::Error::Status(404, _)) => Ok(()),
+            Err(e) => Err(http_error(
+                e,
+                &format!("delete of {key} from the service"),
+            )),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::load_session;
+    use crate::crypto::sha256_hex;
     use crate::delta::{restore_snapshot, sync_with_iterations};
     use crate::manifest::CHUNK_SIZE;
     use crate::snapshot::build_snapshot_bytes;
@@ -645,6 +830,60 @@ mod tests {
                     (200, "application/json", b"{\"ok\":true}".to_vec())
                 }
             }
+            ("GET", p) if p == "/objects" || p.starts_with("/objects?") => {
+                if !authorized {
+                    (401, "application/json", error_json("authentication required"))
+                } else {
+                    // Pages of at most 2 (like a service with a small
+                    // page cap) so client cursor loops are exercised.
+                    let query = p.split_once('?').map(|(_, q)| q).unwrap_or("");
+                    let mut offset = 0usize;
+                    for pair in query.split('&') {
+                        if let Some(v) = pair.strip_prefix("cursor=") {
+                            offset = v.parse().unwrap_or(0);
+                        }
+                        let _ = pair.strip_prefix("limit=");
+                    }
+                    let mut all: Vec<(String, usize)> = objects
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.len()))
+                        .collect();
+                    all.sort();
+                    let page: Vec<&(String, usize)> =
+                        all.iter().skip(offset).take(2).collect();
+                    let next = offset + page.len();
+                    let truncated = next < all.len();
+                    let entries: Vec<String> = page
+                        .iter()
+                        .map(|(k, s)| {
+                            format!("{{\"key\":\"{}\",\"size\":{}}}", json_escape(k), s)
+                        })
+                        .collect();
+                    let mut payload = format!(
+                        "{{\"objects\":[{}],\"truncated\":{}",
+                        entries.join(","),
+                        truncated
+                    );
+                    if truncated {
+                        payload.push_str(&format!(",\"cursor\":\"{next}\""));
+                    }
+                    payload.push('}');
+                    (200, "application/json", payload.into_bytes())
+                }
+            }
+            ("DELETE", p) if p.starts_with("/objects/") => {
+                if !authorized {
+                    (401, "application/json", error_json("authentication required"))
+                } else {
+                    let key = &p["/objects/".len()..];
+                    match objects.lock().unwrap().remove(key) {
+                        Some(_) => (200, "application/json", b"{\"ok\":true}".to_vec()),
+                        None => (404, "application/json", error_json("not found")),
+                    }
+                }
+            }
             ("GET", p) if p.starts_with("/objects/") => {
                 if !authorized {
                     (401, "application/json", error_json("authentication required"))
@@ -819,6 +1058,15 @@ mod tests {
         assert_eq!(rep2.uploaded_files, 1, "second sync uploads only the changed file");
         assert_eq!(rep2.uploaded_chunks, 1);
         assert_eq!(mock.put_count(), 6, "one chunk + manifest more");
+        // Automatic cleanup after the sync deleted the changed file's
+        // old chunk over HTTP (list + DELETE through the real client).
+        assert_eq!(rep2.cleanup_deleted_objects, 1);
+        assert!(!rep2.cleanup_skipped);
+        let old_notes_key = format!("files/{}/0", sha256_hex(b"alpha"));
+        assert!(
+            !mock.objects.lock().unwrap().contains_key(&old_notes_key),
+            "orphaned old chunk deleted by auto-cleanup"
+        );
 
         let cfg2 = Config {
             snapshot_path: dir.join("restored.y4y0snap"),
@@ -885,5 +1133,44 @@ mod tests {
 
         mock.stop();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn service_store_list_and_delete_over_mock_with_pagination() {
+        let mut mock = MockService::start(HashMap::new());
+        let store = ServiceStore::new(&mock.url, MOCK_TOKEN);
+        let a_key = format!("files/{}/0", sha256_hex(b"alpha"));
+        let b_key = format!("files/{}/0", sha256_hex(b"bravo"));
+        store.put("manifest.enc", b"123456").unwrap();
+        store.put(&a_key, b"abcd").unwrap();
+        store.put(&b_key, b"xy").unwrap();
+
+        // The mock pages at 2 objects, so list() must follow cursors
+        // over real HTTP and still return every key with its size.
+        let listed = store.list().unwrap();
+        assert_eq!(listed.len(), 3);
+        let manifest_key = "manifest.enc".to_string();
+        for (key, size) in [(&a_key, 4), (&b_key, 2), (&manifest_key, 6)] {
+            assert!(
+                listed.iter().any(|o| &o.key == key && o.size == size),
+                "missing {key} ({size} bytes) in {listed:?}"
+            );
+        }
+
+        store.delete(&a_key).unwrap();
+        let listed = store.list().unwrap();
+        assert_eq!(listed.len(), 2);
+        assert!(!listed.iter().any(|o| o.key == a_key));
+        // Deleting an absent key is success (cleanup is idempotent).
+        store.delete(&a_key).unwrap();
+        store.delete("files/does-not-exist/9").unwrap();
+
+        let bogus = ServiceStore::new(&mock.url, "bogus-token");
+        let err = bogus.list().unwrap_err();
+        assert!(err.contains("HTTP 401"), "got: {err}");
+        let err = bogus.delete("manifest.enc").unwrap_err();
+        assert!(err.contains("HTTP 401"), "got: {err}");
+
+        mock.stop();
     }
 }

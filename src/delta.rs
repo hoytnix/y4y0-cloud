@@ -67,12 +67,31 @@ pub struct SyncReport {
     pub uploaded_chunks: usize,
     /// Ciphertext bytes uploaded (changed file chunks plus the manifest).
     pub bytes_uploaded: u64,
+    /// Orphaned objects deleted by the automatic post-sync cleanup.
+    pub cleanup_deleted_objects: usize,
+    /// Their total ciphertext size, freed from the user's quota.
+    pub cleanup_freed_bytes: u64,
+    /// True when post-sync cleanup could not run (see cleanup_reason);
+    /// sync itself still succeeded.
+    pub cleanup_skipped: bool,
+    pub cleanup_reason: String,
 }
 
 impl SyncReport {
     pub fn message(&self, who: &str) -> String {
+        let cleanup = if self.cleanup_skipped {
+            format!(" Cleanup skipped ({}).", self.cleanup_reason)
+        } else if self.cleanup_deleted_objects > 0 {
+            format!(
+                " Cleanup freed {} from {} orphaned objects.",
+                human_bytes(self.cleanup_freed_bytes),
+                self.cleanup_deleted_objects
+            )
+        } else {
+            " Cleanup: nothing to free.".to_string()
+        };
         format!(
-            "Synced via the y4y0 Cloud service ({who}): uploaded {} of {} — {} of {} files unchanged ({} uploaded, {} of {} chunks uploaded).",
+            "Synced via the y4y0 Cloud service ({who}): uploaded {} of {} — {} of {} files unchanged ({} uploaded, {} of {} chunks uploaded).{cleanup}",
             human_bytes(self.bytes_uploaded),
             human_bytes(self.total_bytes),
             self.unchanged_files,
@@ -101,6 +120,45 @@ impl RestoreReport {
             human_bytes(self.total_bytes),
             self.total_chunks
         )
+    }
+}
+
+pub struct CleanupReport {
+    pub deleted_objects: usize,
+    pub freed_bytes: u64,
+    /// Listed objects the manifest references (kept, incl. the manifest).
+    pub kept_objects: usize,
+    /// True when cleanup deleted nothing because the cloud manifest
+    /// could not be read (see reason). Cleanup never deletes blind.
+    pub skipped: bool,
+    pub reason: String,
+}
+
+impl CleanupReport {
+    pub fn skipped(reason: String) -> Self {
+        Self {
+            deleted_objects: 0,
+            freed_bytes: 0,
+            kept_objects: 0,
+            skipped: true,
+            reason,
+        }
+    }
+
+    pub fn message(&self, who: &str) -> String {
+        if self.skipped {
+            format!(
+                "Cleanup skipped via the y4y0 Cloud service ({who}): {} — nothing was deleted.",
+                self.reason
+            )
+        } else {
+            format!(
+                "Cleaned up via the y4y0 Cloud service ({who}): freed {} from {} orphaned objects ({} objects kept).",
+                human_bytes(self.freed_bytes),
+                self.deleted_objects,
+                self.kept_objects
+            )
+        }
     }
 }
 
@@ -164,6 +222,129 @@ fn file_chunk_nonce(base: &[u8; 24], file_hash: &str, index: u64) -> [u8; 24] {
 /// the manifest so a passphrase change is detected at sync time.
 fn key_check(chunk_key: &[u8; 32]) -> Vec<u8> {
     hex_decode(&sha256_hex(chunk_key)[..16]).unwrap_or_default()
+}
+
+/// Download and decrypt the cloud manifest, returning it with its exact
+/// JSON bytes and the derived stable chunk key. Shared by restore and
+/// cleanup; every failure here (missing object, wrong passphrase,
+/// corruption) is an error the caller handles — cleanup treats it as
+/// "do not delete anything".
+fn download_manifest(
+    store: &dyn ObjectStore,
+    passphrase: &str,
+) -> Res<(Manifest, Vec<u8>, [u8; 32])> {
+    if passphrase.is_empty() {
+        return Err("empty passphrase".into());
+    }
+    let obj = store
+        .get(MANIFEST_KEY)
+        .map_err(|e| format!("cannot download the cloud manifest: {e}"))?;
+    if obj.len() < ENC_HEADER_LEN {
+        return Err("corrupt cloud manifest (truncated header)".into());
+    }
+    let mut header_bytes = [0u8; ENC_HEADER_LEN];
+    header_bytes.copy_from_slice(&obj[..ENC_HEADER_LEN]);
+    let header = parse_header(&header_bytes)?;
+    let key = derive_key(passphrase, &header.salt, header.iterations);
+    let manifest_nonce = chunk_nonce(&header.base_nonce, MANIFEST_NONCE_COUNTER);
+    let json = decrypt_with_key(&key, &manifest_nonce, &header_bytes, &obj[ENC_HEADER_LEN..])?;
+    if json.len() as u64 != header.plain_len {
+        return Err("corrupt cloud manifest (length mismatch)".into());
+    }
+    let manifest = Manifest::from_json(&json)?;
+    if manifest.salt != header.salt
+        || manifest.base_nonce != header.base_nonce
+        || manifest.iterations != header.iterations
+    {
+        return Err("corrupt cloud manifest (salt/nonce mismatch with its header)".into());
+    }
+    if manifest.chunk_size != CHUNK_SIZE {
+        return Err(format!(
+            "unsupported cloud manifest chunk size {} (expected {CHUNK_SIZE})",
+            manifest.chunk_size
+        ));
+    }
+    for f in &manifest.files {
+        if f.chunk_size != CHUNK_SIZE {
+            return Err(format!(
+                "unsupported chunk size {} for file {:?} (expected {CHUNK_SIZE})",
+                f.chunk_size, f.path
+            ));
+        }
+    }
+    let chunk_key = derive_key(passphrase, &manifest.chunk_salt, manifest.iterations);
+    if !manifest.chunk_key_check.is_empty() && manifest.chunk_key_check != key_check(&chunk_key) {
+        return Err(
+            "decryption failed: wrong passphrase or the cloud object is corrupted".into(),
+        );
+    }
+    Ok((manifest, json, chunk_key))
+}
+
+/// The authoritative referenced set for cleanup: the manifest itself
+/// plus every chunk key of every file it lists.
+fn referenced_keys(manifest: &Manifest) -> HashSet<String> {
+    let mut keys = HashSet::new();
+    keys.insert(MANIFEST_KEY.to_string());
+    for f in &manifest.files {
+        for index in 0..f.chunks {
+            keys.insert(Manifest::file_chunk_key(&f.sha256, index));
+        }
+    }
+    keys
+}
+
+/// Delete cloud objects the current manifest no longer references
+/// (old chunks of changed files, chunks of deleted files, legacy
+/// disk chunks), freeing their bytes from the user's 11 GB quota.
+/// The service cannot do this itself — the manifest is ciphertext to
+/// it — so the app reads the manifest and drives DELETEs.
+///
+/// Safety: if the manifest cannot be downloaded or decrypted, cleanup
+/// deletes nothing and returns a skipped report (never blind). A
+/// referenced object and `manifest.enc` itself are never deleted.
+/// Individual delete failures do not stop the sweep; they are reported
+/// as an error naming how much was still freed.
+pub fn cleanup_cloud(store: &dyn ObjectStore, passphrase: &str) -> Res<CleanupReport> {
+    let (manifest, _json, _chunk_key) = match download_manifest(store, passphrase) {
+        Ok(downloaded) => downloaded,
+        Err(e) => return Ok(CleanupReport::skipped(format!("cannot read the cloud manifest: {e}"))),
+    };
+    let referenced = referenced_keys(&manifest);
+    let listed = store.list()?;
+    let mut deleted_objects = 0usize;
+    let mut freed_bytes: u64 = 0;
+    let mut kept_objects = 0usize;
+    let mut failures: Vec<String> = Vec::new();
+    for object in &listed {
+        if object.key == MANIFEST_KEY || referenced.contains(&object.key) {
+            kept_objects += 1;
+            continue;
+        }
+        match store.delete(&object.key) {
+            Ok(()) => {
+                deleted_objects += 1;
+                freed_bytes += object.size;
+            }
+            Err(e) => failures.push(format!("{}: {e}", object.key)),
+        }
+    }
+    if failures.is_empty() {
+        Ok(CleanupReport {
+            deleted_objects,
+            freed_bytes,
+            kept_objects,
+            skipped: false,
+            reason: String::new(),
+        })
+    } else {
+        Err(format!(
+            "cleanup freed {} ({deleted_objects} objects) but {} deletion(s) failed, first: {}",
+            human_bytes(freed_bytes),
+            failures.len(),
+            failures[0]
+        ))
+    }
 }
 
 /// Sync the local file-level snapshot to the cloud, uploading only the
@@ -298,6 +479,14 @@ pub(crate) fn sync_with_iterations(
 
     // Only now that the cloud manifest is in place: update the local copy.
     save_local_manifest(&cfg.manifest_path, &json)?;
+    // Automatic cleanup, right after the new manifest is uploaded: the
+    // just-uploaded manifest is authoritative, so chunks it no longer
+    // references (changed/deleted files) are orphans. Cleanup problems
+    // never fail the sync that already succeeded.
+    let cleanup = match cleanup_cloud(store, passphrase) {
+        Ok(report) => report,
+        Err(e) => CleanupReport::skipped(format!("cleanup failed: {e}")),
+    };
     Ok(SyncReport {
         total_bytes,
         total_files: manifest.files.len(),
@@ -306,6 +495,10 @@ pub(crate) fn sync_with_iterations(
         total_chunks,
         uploaded_chunks,
         bytes_uploaded,
+        cleanup_deleted_objects: cleanup.deleted_objects,
+        cleanup_freed_bytes: cleanup.freed_bytes,
+        cleanup_skipped: cleanup.skipped,
+        cleanup_reason: cleanup.reason,
     })
 }
 
@@ -318,51 +511,7 @@ pub fn restore_snapshot(
     cfg: &Config,
     passphrase: &str,
 ) -> Res<RestoreReport> {
-    if passphrase.is_empty() {
-        return Err("empty passphrase".into());
-    }
-    let obj = store
-        .get(MANIFEST_KEY)
-        .map_err(|e| format!("cannot download the cloud manifest: {e}"))?;
-    if obj.len() < ENC_HEADER_LEN {
-        return Err("corrupt cloud manifest (truncated header)".into());
-    }
-    let mut header_bytes = [0u8; ENC_HEADER_LEN];
-    header_bytes.copy_from_slice(&obj[..ENC_HEADER_LEN]);
-    let header = parse_header(&header_bytes)?;
-    let key = derive_key(passphrase, &header.salt, header.iterations);
-    let manifest_nonce = chunk_nonce(&header.base_nonce, MANIFEST_NONCE_COUNTER);
-    let json = decrypt_with_key(&key, &manifest_nonce, &header_bytes, &obj[ENC_HEADER_LEN..])?;
-    if json.len() as u64 != header.plain_len {
-        return Err("corrupt cloud manifest (length mismatch)".into());
-    }
-    let manifest = Manifest::from_json(&json)?;
-    if manifest.salt != header.salt
-        || manifest.base_nonce != header.base_nonce
-        || manifest.iterations != header.iterations
-    {
-        return Err("corrupt cloud manifest (salt/nonce mismatch with its header)".into());
-    }
-    if manifest.chunk_size != CHUNK_SIZE {
-        return Err(format!(
-            "unsupported cloud manifest chunk size {} (expected {CHUNK_SIZE})",
-            manifest.chunk_size
-        ));
-    }
-    for f in &manifest.files {
-        if f.chunk_size != CHUNK_SIZE {
-            return Err(format!(
-                "unsupported chunk size {} for file {:?} (expected {CHUNK_SIZE})",
-                f.chunk_size, f.path
-            ));
-        }
-    }
-    let chunk_key = derive_key(passphrase, &manifest.chunk_salt, manifest.iterations);
-    if !manifest.chunk_key_check.is_empty() && manifest.chunk_key_check != key_check(&chunk_key) {
-        return Err(
-            "decryption failed: wrong passphrase or the cloud object is corrupted".into(),
-        );
-    }
+    let (manifest, json, chunk_key) = download_manifest(store, passphrase)?;
 
     if let Some(parent) = cfg.snapshot_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -464,6 +613,7 @@ fn restore_files(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::service::ListedObject;
     use crate::snapshot::{build_snapshot_bytes, parse_snapshot, read_file_chunk};
     use std::collections::HashMap;
     use std::sync::Mutex;
@@ -515,6 +665,22 @@ mod tests {
                 .get(key)
                 .cloned()
                 .ok_or_else(|| format!("object {key} not found (HTTP 404)"))
+        }
+        fn list(&self) -> Res<Vec<ListedObject>> {
+            let map = self.objects.lock().unwrap();
+            let mut out: Vec<ListedObject> = map
+                .iter()
+                .map(|(k, v)| ListedObject {
+                    key: k.clone(),
+                    size: v.len() as u64,
+                })
+                .collect();
+            out.sort_by(|a, b| a.key.cmp(&b.key));
+            Ok(out)
+        }
+        fn delete(&self, key: &str) -> Res<()> {
+            self.objects.lock().unwrap().remove(key);
+            Ok(())
         }
     }
 
@@ -805,6 +971,135 @@ mod tests {
         let cfg2 = test_cfg(&dir, "restored.y4y0snap", "restored-manifest.json");
         assert!(restore_snapshot(&store, &cfg2, "pw").is_err());
         assert!(!cfg2.snapshot_path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_cleanup_after_sync_deletes_changed_and_deleted_file_orphans() {
+        let dir = tempdir("auto-cleanup");
+        let cfg = test_cfg(&dir, "snapshot.y4y0snap", "manifest.json");
+        let store = MemoryStore::new();
+        write_snapshot(
+            &cfg,
+            b"{}",
+            &[
+                ("a.txt", None, b"alpha-v1"),
+                ("b.txt", None, b"bravo"),
+                ("c.txt", None, b"charlie"),
+            ],
+        );
+        let rep1 = sync_with_iterations(&store, &cfg, "pw", TEST_ITERS).unwrap();
+        assert_eq!(rep1.cleanup_deleted_objects, 0);
+        assert_eq!(rep1.cleanup_freed_bytes, 0);
+        assert!(!rep1.cleanup_skipped);
+        let old_a = Manifest::file_chunk_key(&sha256_hex(b"alpha-v1"), 0);
+        let c_key = Manifest::file_chunk_key(&sha256_hex(b"charlie"), 0);
+        assert!(store.has(&old_a) && store.has(&c_key));
+
+        // Change a.txt and delete c.txt: both old chunks are orphaned by
+        // the new manifest and the automatic cleanup must free them:
+        // (8 + 16 tag) + (7 + 16 tag) = 47 ciphertext bytes.
+        write_snapshot(
+            &cfg,
+            b"{}",
+            &[("a.txt", None, b"alpha-v2-longer"), ("b.txt", None, b"bravo")],
+        );
+        let rep2 = sync_with_iterations(&store, &cfg, "pw", TEST_ITERS).unwrap();
+        assert_eq!(rep2.cleanup_deleted_objects, 2);
+        assert_eq!(rep2.cleanup_freed_bytes, 47);
+        assert!(!rep2.cleanup_skipped);
+        assert!(
+            rep2.message("y4y0-cloud")
+                .contains("Cleanup freed 47 B from 2 orphaned objects"),
+            "{}",
+            rep2.message("y4y0-cloud")
+        );
+        assert!(!store.has(&old_a), "changed file's old chunk deleted");
+        assert!(!store.has(&c_key), "deleted file's chunk deleted");
+        assert!(store.has(&Manifest::file_chunk_key(&sha256_hex(b"alpha-v2-longer"), 0)));
+        assert!(store.has(&Manifest::file_chunk_key(&sha256_hex(b"bravo"), 0)));
+        assert!(store.has(MANIFEST_KEY), "manifest itself is never deleted");
+
+        // What cleanup kept is exactly what restore needs.
+        let cfg2 = test_cfg(&dir, "restored.y4y0snap", "restored-manifest.json");
+        restore_snapshot(&store, &cfg2, "pw").unwrap();
+        assert_eq!(
+            std::fs::read(&cfg2.snapshot_path).unwrap(),
+            std::fs::read(&cfg.snapshot_path).unwrap()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_cloud_deletes_only_unreferenced_objects() {
+        let dir = tempdir("manual-cleanup");
+        let cfg = test_cfg(&dir, "snapshot.y4y0snap", "manifest.json");
+        let store = MemoryStore::new();
+        write_snapshot(
+            &cfg,
+            b"{}",
+            &[("a.txt", None, b"alpha"), ("b.txt", None, b"bravo")],
+        );
+        sync_with_iterations(&store, &cfg, "pw", TEST_ITERS).unwrap();
+        // Planted orphans: a file chunk nothing references and a legacy
+        // pre-file-level disk chunk.
+        let orphan = Manifest::file_chunk_key(&sha256_hex(b"orphan"), 0);
+        let legacy = format!("chunks/{}", sha256_hex(b"legacy"));
+        store.put(&orphan, &vec![9u8; 100]).unwrap();
+        store.put(&legacy, &vec![8u8; 12]).unwrap();
+
+        let rep = cleanup_cloud(&store, "pw").unwrap();
+        assert!(!rep.skipped);
+        assert_eq!(rep.deleted_objects, 2);
+        assert_eq!(rep.freed_bytes, 112);
+        assert_eq!(rep.kept_objects, 3, "manifest + a chunk + b chunk");
+        assert!(!store.has(&orphan) && !store.has(&legacy));
+        assert!(store.has(MANIFEST_KEY));
+        assert!(store.has(&Manifest::file_chunk_key(&sha256_hex(b"alpha"), 0)));
+        assert!(store.has(&Manifest::file_chunk_key(&sha256_hex(b"bravo"), 0)));
+        assert!(
+            rep.message("y4y0-cloud").contains("freed 112 B from 2 orphaned objects"),
+            "{}",
+            rep.message("y4y0-cloud")
+        );
+
+        // Idempotent: a second sweep finds nothing to free.
+        let rep2 = cleanup_cloud(&store, "pw").unwrap();
+        assert_eq!(rep2.deleted_objects, 0);
+        assert_eq!(rep2.freed_bytes, 0);
+        assert_eq!(rep2.kept_objects, 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_cloud_skips_without_deleting_when_manifest_unreadable() {
+        let dir = tempdir("cleanup-skip");
+        let cfg = test_cfg(&dir, "snapshot.y4y0snap", "manifest.json");
+        let store = MemoryStore::new();
+        write_snapshot(&cfg, b"{}", &[("a.txt", None, b"alpha")]);
+        sync_with_iterations(&store, &cfg, "pw", TEST_ITERS).unwrap();
+        let orphan = Manifest::file_chunk_key(&sha256_hex(b"orphan"), 0);
+        store.put(&orphan, &vec![9u8; 50]).unwrap();
+        let before = store.objects.lock().unwrap().len();
+
+        // Wrong passphrase: manifest cannot be decrypted, so cleanup
+        // must delete nothing at all — not even the obvious orphan.
+        let rep = cleanup_cloud(&store, "wrong passphrase").unwrap();
+        assert!(rep.skipped);
+        assert_eq!(rep.deleted_objects, 0);
+        assert!(rep.reason.contains("cannot read the cloud manifest"), "{}", rep.reason);
+        assert!(rep.reason.contains("wrong passphrase"), "{}", rep.reason);
+        assert_eq!(store.objects.lock().unwrap().len(), before);
+        assert!(store.has(&orphan));
+
+        // No manifest at all (fresh account): also a safe skip.
+        let empty = MemoryStore::new();
+        empty.put(&orphan, &vec![9u8; 50]).unwrap();
+        let rep = cleanup_cloud(&empty, "pw").unwrap();
+        assert!(rep.skipped);
+        assert_eq!(rep.deleted_objects, 0);
+        assert!(rep.reason.contains("cannot download the cloud manifest"), "{}", rep.reason);
+        assert!(empty.has(&orphan));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -50,6 +50,9 @@ Clicking the tray icon (a cloud glyph in the macOS menu bar) opens:
 - `Restore from cloud` — download the manifest and each file's chunks,
   decrypt and reassemble them (verifying each file's single hash), and
   replace the local snapshot for the page to import
+- `Clean up cloud storage` — delete cloud objects the current manifest
+  no longer references (orphaned old chunks), freeing quota; also runs
+  automatically right after each successful sync
 - `Sign out` — revoke the session on the service and delete the local
   session token (the next sync prompts for sign-in again)
 - `Quit y4y0 Cloud`
@@ -71,7 +74,7 @@ cargo build --release
 
 The release profile is size-first (`opt-level = "z"`, fat LTO,
 `panic = "abort"`, stripped, single codegen unit). The stripped binary is
-930,944 bytes (909 KiB, under the 1 MiB budget): blocking I/O only, with `tray-icon`
+930,992 bytes (909 KiB, under the 1 MiB budget): blocking I/O only, with `tray-icon`
 (native tray + `muda` menus), `ureq` over the system TLS stack (no
 `reqwest`, no Rustls/ring; the service API is HTTPS + Bearer token,
 with the `native-tls` connector passed explicitly), hand-rolled JSON
@@ -94,6 +97,7 @@ setup checks and scripts):
 ./target/release/y4y0-cloud --logout    # revoke the session and sign out
 ./target/release/y4y0-cloud --sync      # upload now
 ./target/release/y4y0-cloud --restore   # download now
+./target/release/y4y0-cloud --cleanup   # delete orphaned cloud objects now
 ./target/release/y4y0-cloud --help
 ```
 
@@ -181,6 +185,18 @@ success), so a wrong passphrase or a truncated download never clobbers
 your current snapshot and never places restored files. The sync result
 reports the saving, e.g. "uploaded 12 KiB of 1.0 GiB — 41 of 42 files
 unchanged (1 uploaded, 1 of 57 chunks uploaded)".
+
+After each successful sync (and on demand via the tray's *Clean up cloud
+storage* or `--cleanup`), the app garbage-collects: it lists the user's
+cloud objects (`GET /objects` on the service, paginated), reads the
+current manifest, and DELETEs every object the manifest does not
+reference — old chunks of changed files and chunks of deleted files —
+reporting how many objects and bytes were freed. The manifest itself
+and every referenced chunk are always kept, and if the manifest cannot
+be read (for example a wrong passphrase) cleanup deletes nothing and
+reports that it skipped. Freed objects stop counting toward the 11 GB
+quota immediately (the service subtracts each delete from its usage
+record).
 
 ## Snapshot file: page companion spec
 
@@ -298,7 +314,7 @@ the point of client-side encryption.
 
 ## Verification done
 
-- `cargo test` (42 tests): PBKDF2 against the RFC 7914 vector; SHA-256
+- `cargo test` (46 tests): PBKDF2 against the RFC 7914 vector; SHA-256
   known vectors; file-level snapshot parsing, per-file hashing, and
   chunk reading at chunk boundaries (short final chunk, empty file,
   bad magic, version-1 rejection, truncation, unsafe/duplicate paths,
@@ -321,7 +337,7 @@ the point of client-side encryption.
   bogus-token 401, and a 413 storage-quota rejection reported as a
   storage-limit error) with delta sync and restore through that mock. The
   old SigV4 tests are gone with request signing itself.
-- Service suite in `~/Dev/y4y0-cloud-service` (`node --test`, 16 tests
+- Service suite in `~/Dev/y4y0-cloud-service` (`node --test`, 19 tests
   against in-memory D1/R2 fakes): PBKDF2 verify including the chained
   passes above the deployed 100,000-per-call cap; register, login
   (wrong password and unknown user both 401), logout revocation,
@@ -329,7 +345,8 @@ the point of client-side encryption.
   `users/<username>/`; cross-user isolation (the other user's reads
   404 and writes stay in their own prefix); key allowlist; 4 MiB cap;
   and the 11 GB per-user storage quota (413 with nothing stored,
-  overwrite deltas, deletes freeing space, usage matching stored bytes).
+  overwrite deltas, deletes freeing space, usage matching stored bytes)
+  plus the paginated object list used by cleanup.
 - End-to-end with the release binary against the deployed service and
   the real `y4y0-cloud` bucket (throwaway accounts, cleaned up
   afterwards: every uploaded object deleted and the D1 account rows
@@ -350,7 +367,17 @@ the point of client-side encryption.
   surfaced the deployed runtime's 100,000-iteration PBKDF2 cap, worked
   around by chained passes in the service, and ureq's need for the
   explicit `native-tls` connector for HTTPS.)
-- Stripped release binary: 930,944 bytes, under 1 MiB (see build notes
+- Garbage-collection end-to-end against the deployed service and real
+  bucket (throwaway account, cleaned up afterwards, 0 objects and
+  0 account rows remaining): after a first sync, a planted 100-byte
+  orphan and then a sync that changed one file and deleted another,
+  the automatic post-sync cleanup freed 147 bytes from 3 orphaned
+  objects (the changed file's old chunk, the deleted file's chunk,
+  and the planted orphan), the D1 usage record matched the listed
+  stored bytes at every step (1057 -> 797 bytes), a wrong-passphrase
+  `--cleanup` skipped without deleting anything, and a correct
+  on-demand `--cleanup` freed a further planted 50-byte orphan.
+- Stripped release binary: 930,992 bytes, under 1 MiB (see build notes
   above; check with `stat -f%z target/release/y4y0-cloud` on macOS).
 
 ## Still open
