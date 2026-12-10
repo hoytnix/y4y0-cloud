@@ -13,8 +13,11 @@
 
 mod config;
 mod crypto;
+mod delta;
+mod manifest;
 mod prompt;
 mod r2;
+mod snapshot;
 mod util;
 
 use std::path::PathBuf;
@@ -23,6 +26,8 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use config::{load_state, save_state, status_text, Config};
+use delta::{restore_snapshot, sync_snapshot, RestoreReport, SyncReport};
+use r2::R2Store;
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIconBuilder, TrayIconEvent};
 use util::{human_bytes, now_unix, Res};
@@ -33,8 +38,8 @@ y4y0-cloud — manual tray sync of the y4y0 snapshot to private R2 storage
 
 USAGE:
   y4y0-cloud            Run in the system tray (menu: Sync / Restore / Quit)
-  y4y0-cloud --sync     Encrypt the local snapshot and upload it now
-  y4y0-cloud --restore  Download and decrypt the cloud snapshot now
+  y4y0-cloud --sync     Upload only the disk chunks that changed (delta sync)
+  y4y0-cloud --restore  Download the manifest and chunks, reassemble the snapshot
   y4y0-cloud --check    Show resolved R2/snapshot settings (secrets hidden)
   y4y0-cloud --version  Print the version
   y4y0-cloud --help     Show this help
@@ -65,41 +70,43 @@ impl Op {
             Op::Restore => "Restoring from cloud…",
         }
     }
-    fn success_message(self, cfg: &Config, plain_len: u64) -> String {
-        match self {
-            Op::Sync => format!(
-                "Synced {} snapshot to R2 bucket \"{}\".",
-                human_bytes(plain_len),
-                cfg.bucket
-            ),
-            Op::Restore => format!(
-                "Restored {} snapshot from R2 bucket \"{}\".",
-                human_bytes(plain_len),
-                cfg.bucket
-            ),
+    fn success_message(self, result: &OpResult, bucket: &str) -> String {
+        match result {
+            OpResult::Sync(report) => report.message(bucket),
+            OpResult::Restore(report) => report.message(bucket),
         }
     }
 }
 
+enum OpResult {
+    Sync(SyncReport),
+    Restore(RestoreReport),
+}
+
 /// One full manual operation: resolve config, prompt, transfer.
 /// Runs on a worker thread in tray mode (blocking I/O, no async runtime).
-fn run_op(op: Op, cfg: &Config) -> Res<u64> {
+fn run_op(op: Op, cfg: &Config) -> Res<OpResult> {
     if !cfg.is_configured() {
         return Err(cfg.missing_message());
     }
     let passphrase = prompt::get_passphrase(op == Op::Sync)?;
+    let store = R2Store::new(cfg);
     match op {
-        Op::Sync => r2::upload_snapshot(cfg, &passphrase),
-        Op::Restore => r2::download_snapshot(cfg, &passphrase),
+        Op::Sync => Ok(OpResult::Sync(sync_snapshot(&store, cfg, &passphrase)?)),
+        Op::Restore => Ok(OpResult::Restore(restore_snapshot(
+            &store,
+            cfg,
+            &passphrase,
+        )?)),
     }
 }
 
 fn cli_op(op: Op) -> i32 {
     let cfg = Config::resolve();
     match run_op(op, &cfg) {
-        Ok(plain_len) => {
+        Ok(result) => {
             save_state(&cfg.state_path, now_unix(), op.state_action());
-            println!("{}", op.success_message(&cfg, plain_len));
+            println!("{}", op.success_message(&result, &cfg.bucket));
             0
         }
         Err(e) => {
@@ -130,8 +137,20 @@ fn cli_check() -> i32 {
         "  last sync:     {}",
         status_text(load_state(&cfg.state_path).as_ref())
     );
+    let local_manifest_status = match std::fs::read(&cfg.manifest_path) {
+        Ok(bytes) => match manifest::Manifest::from_json(&bytes) {
+            Ok(m) => format!("{} chunks known in cloud", m.chunks.len()),
+            Err(_) => "unreadable (sync will re-upload every chunk)".to_string(),
+        },
+        Err(_) => "missing (first sync uploads every chunk)".to_string(),
+    };
     println!("  bucket:        {}", cfg.bucket);
-    println!("  object key:    {}", cfg.object_key);
+    println!("  manifest key:  {}", cfg.manifest_key);
+    println!(
+        "  local manifest: {} ({})",
+        cfg.manifest_path.display(),
+        local_manifest_status
+    );
     println!("  region:        {}", cfg.region);
     println!("  endpoint:      {}", cfg.endpoint_base);
     println!(
@@ -204,7 +223,7 @@ fn cloud_icon_rgba() -> (Vec<u8>, u32, u32) {
 
 struct OpOutcome {
     op: Op,
-    result: Res<u64>,
+    result: Res<OpResult>,
     state_path: PathBuf,
     bucket: String,
 }
@@ -356,20 +375,15 @@ fn tray_main() -> i32 {
         // Worker completions.
         while let Ok(outcome) = rx.try_recv() {
             busy = false;
-            let cfg_now = Config::resolve();
             match outcome.result {
-                Ok(plain_len) => {
+                Ok(result) => {
                     save_state(&outcome.state_path, now_unix(), outcome.op.state_action());
                     status_item.set_text(status_text(
                         load_state(&outcome.state_path).as_ref(),
                     ));
-                    let msg = outcome.op.success_message(
-                        &Config {
-                            bucket: outcome.bucket.clone(),
-                            ..cfg_now
-                        },
-                        plain_len,
-                    );
+                    let msg = outcome
+                        .op
+                        .success_message(&result, &outcome.bucket.clone());
                     prompt::show_success(&msg);
                 }
                 Err(e) => {

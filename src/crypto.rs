@@ -18,13 +18,17 @@
 //! into the first 8 bytes, so an encrypted stream never needs its chunk
 //! nonces stored. Encryption and decryption stream in 1 MiB chunks, so a
 //! multi-gigabyte data disk is never held in memory.
+//!
+//! Delta sync (see `delta.rs`) reuses this header, PBKDF2, and the chunk
+//! nonce pattern, but derives one key per sync and encrypts each 1 MiB disk
+//! chunk and the manifest as separate objects with [`encrypt_with_key`].
 
 use std::io::{Read, Write};
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::XChaCha20Poly1305;
 use hmac::{Hmac, Mac};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 
 use crate::util::{random_bytes, Res};
 
@@ -77,7 +81,7 @@ pub struct Header {
     pub plain_len: u64,
 }
 
-fn build_header(h: &Header) -> [u8; HEADER_LEN] {
+pub(crate) fn build_header(h: &Header) -> [u8; HEADER_LEN] {
     let mut out = [0u8; HEADER_LEN];
     out[0..8].copy_from_slice(MAGIC);
     out[8] = VERSION;
@@ -88,7 +92,7 @@ fn build_header(h: &Header) -> [u8; HEADER_LEN] {
     out
 }
 
-fn parse_header(bytes: &[u8; HEADER_LEN]) -> Res<Header> {
+pub(crate) fn parse_header(bytes: &[u8; HEADER_LEN]) -> Res<Header> {
     if &bytes[0..8] != MAGIC {
         return Err("not an encrypted y4y0 cloud object (bad magic)".into());
     }
@@ -112,20 +116,21 @@ fn parse_header(bytes: &[u8; HEADER_LEN]) -> Res<Header> {
     })
 }
 
-fn chunk_nonce(base: &[u8; 24], counter: u64) -> [u8; 24] {
+pub(crate) fn chunk_nonce(base: &[u8; 24], counter: u64) -> [u8; 24] {
     let mut nonce = *base;
     let c = u64::from_le_bytes(nonce[0..8].try_into().unwrap()) ^ counter;
     nonce[0..8].copy_from_slice(&c.to_le_bytes());
     nonce
 }
 
-fn derive_key(passphrase: &str, salt: &[u8; 16], iterations: u32) -> [u8; 32] {
+pub(crate) fn derive_key(passphrase: &str, salt: &[u8; 16], iterations: u32) -> [u8; 32] {
     let mut key = [0u8; 32];
     pbkdf2_hmac_sha256(passphrase.as_bytes(), salt, iterations, &mut key);
     key
 }
 
 /// Exact encrypted size for a plaintext of `plain_len` bytes (for Content-Length).
+#[allow(dead_code)]
 pub fn ciphertext_len(plain_len: u64) -> u64 {
     let chunks = if plain_len == 0 {
         1
@@ -133,6 +138,38 @@ pub fn ciphertext_len(plain_len: u64) -> u64 {
         (plain_len + CHUNK as u64 - 1) / CHUNK as u64
     };
     HEADER_LEN as u64 + plain_len + chunks * (4 + TAG_LEN as u64)
+}
+
+/// SHA-256 of `data` as lowercase hex (chunk content addresses, snapshot checks).
+pub fn sha256_hex(data: &[u8]) -> String {
+    crate::util::hex_encode(&Sha256::digest(data))
+}
+
+/// Encrypt one in-memory object (a disk chunk or the manifest JSON) with an
+/// already-derived key. Returns ciphertext plus the 16-byte Poly1305 tag.
+/// Delta sync derives the key once per sync and calls this per object with a
+/// distinct nonce per object, so PBKDF2 never runs per chunk.
+pub fn encrypt_with_key(
+    key: &[u8; 32],
+    nonce: &[u8; 24],
+    aad: &[u8],
+    plain: &[u8],
+) -> Vec<u8> {
+    XChaCha20Poly1305::new(key.into())
+        .encrypt(nonce.into(), Payload { msg: plain, aad })
+        .expect("XChaCha20-Poly1305 encryption cannot fail for in-range input")
+}
+
+/// Decrypt one object produced by [`encrypt_with_key`].
+pub fn decrypt_with_key(
+    key: &[u8; 32],
+    nonce: &[u8; 24],
+    aad: &[u8],
+    ciphertext: &[u8],
+) -> Res<Vec<u8>> {
+    XChaCha20Poly1305::new(key.into())
+        .decrypt(nonce.into(), Payload { msg: ciphertext, aad })
+        .map_err(|_| "decryption failed: wrong passphrase or the cloud object is corrupted".to_string())
 }
 
 /// Streaming encryptor: wraps a plaintext reader and yields header + chunk
@@ -151,6 +188,7 @@ pub struct EncryptReader<R: Read> {
     done: bool,
 }
 
+#[allow(dead_code)]
 impl<R: Read> EncryptReader<R> {
     pub fn new(
         src: R,
@@ -295,6 +333,7 @@ fn read_chunk_len<R: Read>(src: &mut R) -> Res<Option<u32>> {
 
 /// Decrypt a whole encrypted stream to `dst`, returning the plaintext length.
 /// Verifies the header plaintext length at the end.
+#[allow(dead_code)]
 pub fn decrypt_stream<R: Read, W: Write>(
     src: &mut R,
     dst: &mut W,
@@ -439,6 +478,33 @@ mod tests {
         let mut src = Cursor::new(ciphertext);
         let mut out = Vec::new();
         assert!(decrypt_stream(&mut src, &mut out, "passphrase").is_err());
+    }
+
+    #[test]
+    fn sha256_known_vectors() {
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+    }
+
+    #[test]
+    fn with_key_roundtrip_and_wrong_key_fails() {
+        let key = derive_key("passphrase", &[5u8; 16], 1_000);
+        let nonce = chunk_nonce(&[9u8; 24], 7);
+        let ct = encrypt_with_key(&key, &nonce, b"aad", b"chunk bytes");
+        assert_eq!(ct.len(), b"chunk bytes".len() + TAG_LEN);
+        assert_eq!(
+            decrypt_with_key(&key, &nonce, b"aad", &ct).unwrap(),
+            b"chunk bytes"
+        );
+        let wrong = derive_key("other passphrase", &[5u8; 16], 1_000);
+        assert!(decrypt_with_key(&wrong, &nonce, b"aad", &ct).is_err());
+        assert!(decrypt_with_key(&key, &nonce, b"other aad", &ct).is_err());
     }
 
     #[test]

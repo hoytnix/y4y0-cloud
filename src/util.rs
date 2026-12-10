@@ -66,6 +66,26 @@ pub fn hex_encode(bytes: &[u8]) -> String {
 }
 
 /// The user's home directory from the environment (no dirs crate).
+pub fn hex_decode(s: &str) -> Res<Vec<u8>> {
+    fn nibble(c: u8) -> Res<u8> {
+        match c {
+            b'0'..=b'9' => Ok(c - b'0'),
+            b'a'..=b'f' => Ok(c - b'a' + 10),
+            b'A'..=b'F' => Ok(c - b'A' + 10),
+            _ => Err(format!("invalid hex character '{}'", c as char)),
+        }
+    }
+    let bytes = s.as_bytes();
+    if bytes.len() % 2 != 0 {
+        return Err("hex string has odd length".into());
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks(2) {
+        out.push((nibble(pair[0])? << 4) | nibble(pair[1])?);
+    }
+    Ok(out)
+}
+
 pub fn home_dir() -> Option<PathBuf> {
     for var in ["HOME", "USERPROFILE"] {
         if let Ok(v) = std::env::var(var) {
@@ -146,5 +166,13 @@ mod tests {
         assert_eq!(fmt_status_time(0), "1970-01-01 00:00 UTC");
         assert_eq!(human_bytes(512), "512 B");
         assert_eq!(human_bytes(1 << 20), "1.0 MiB");
+    }
+
+    #[test]
+    fn hex_roundtrip() {
+        assert_eq!(hex_encode(&[0xde, 0xad, 0xbe, 0xef]), "deadbeef");
+        assert_eq!(hex_decode("deadBEEF").unwrap(), vec![0xde, 0xad, 0xbe, 0xef]);
+        assert!(hex_decode("abc").is_err());
+        assert!(hex_decode("zz").is_err());
     }
 }

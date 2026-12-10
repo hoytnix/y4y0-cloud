@@ -25,9 +25,10 @@ disk contains secrets (API keys, config, models). Do not use the public
 Clicking the tray icon (a cloud glyph in the macOS menu bar) opens:
 
 - `Last sync: …` — status line for the last successful sync/restore (or `never`)
-- `Sync to cloud` — encrypt the current snapshot and upload it
-- `Restore from cloud` — download the latest cloud copy, decrypt it, and
-  replace the local snapshot for the page to import
+- `Sync to cloud` — delta sync: upload only the disk chunks that changed,
+  then the manifest (the result reports bytes uploaded vs. disk size)
+- `Restore from cloud` — download the manifest and its chunks, decrypt
+  them, and replace the local snapshot for the page to import
 - `Quit y4y0 Cloud`
 
 Sync actions are manual only. While a transfer runs, the status line shows
@@ -45,7 +46,7 @@ cargo build --release
 
 The release profile is size-first (`opt-level = "z"`, fat LTO,
 `panic = "abort"`, stripped, single codegen unit). The stripped binary is
-878,272 bytes (858 KiB, under the 1 MiB budget): blocking I/O only, with `tray-icon`
+894,992 bytes (874 KiB, under the 1 MiB budget): blocking I/O only, with `tray-icon`
 (native tray + `muda` menus), `ureq` over the system TLS stack (no
 `reqwest`, no Rustls/ring), hand-rolled SigV4 signing for R2 (no AWS SDK,
 no async runtime), and `chacha20poly1305` + `sha2`/`hmac` for encryption.
@@ -74,7 +75,10 @@ variables before launching, or create `~/y4y0-cloud/config.txt` (keep it
 `chmod 600`; it is covered by this repo's `.gitignore`).
 
 1. In Cloudflare, create a **private** R2 bucket named `y4y0-cloud` and an
-   API token with **Object Read & Write** for it.
+   API token with **Object Read & Write** for it. Creating that token via
+   the Cloudflare API needs a login with token-creation permission (the
+   wrangler OAuth login does not have it), so create the token in the
+   dashboard (R2 → API tokens) scoped to this bucket.
 2. Provide the three settings (environment shown; config file keys in
    parentheses):
 
@@ -101,14 +105,27 @@ Optional settings (environment / config key / default):
 | Bucket | `R2_BUCKET`, `Y4Y0_CLOUD_BUCKET` | `bucket` | `y4y0-cloud` |
 | Endpoint | `R2_ENDPOINT`, `Y4Y0_R2_ENDPOINT` | `endpoint` | `https://<account>.r2.cloudflarestorage.com` |
 | Region (SigV4) | `R2_REGION` | `region` | `auto` |
-| Object key | `Y4Y0_CLOUD_OBJECT_KEY` | `object_key` | `snapshot.enc` |
+| Manifest key (cloud) | `Y4Y0_CLOUD_MANIFEST_KEY` | `manifest_key` | `manifest.enc` |
 | Snapshot file | `Y4Y0_SNAPSHOT_PATH`, `Y4Y0_CLOUD_SNAPSHOT_PATH` | `snapshot_path` | `~/y4y0-cloud/snapshot.y4y0snap` |
+| Local manifest copy | `Y4Y0_CLOUD_MANIFEST_PATH` | `manifest_path` | `manifest.json` next to the snapshot |
 | Config file | `Y4Y0_CLOUD_CONFIG` | — | `~/y4y0-cloud/config.txt` |
 
-A single cloud object (`snapshot.enc`) holds the latest copy; each sync
-overwrites it. Restore replaces the local snapshot atomically (decrypt to
-a `.tmp` file, rename on success), so a wrong passphrase or a truncated
-download never clobbers your current snapshot.
+Cloud layout (delta sync; there is no whole-snapshot cloud object):
+
+- `chunks/<sha256-hex>` — one encrypted object per distinct 1 MiB disk
+  chunk, content-addressed by the chunk's SHA-256 hash.
+- `manifest.enc` — the encrypted manifest: every chunk hash in disk order,
+  plus disk size, chunk size (1 MiB), and the page settings JSON.
+
+Each sync re-hashes the raw disk, uploads only chunks whose hash is absent
+from the local manifest copy (already known to be in the cloud), then
+uploads the new manifest and updates the local copy (`manifest.json` next
+to the snapshot). Restore downloads the manifest and all its chunks,
+verifies each chunk hash, reassembles disk + settings, and replaces the
+local snapshot atomically (decrypt to a `.tmp` file, rename on success),
+so a wrong passphrase or a truncated download never clobbers your current
+snapshot. The sync result reports the saving, e.g. "uploaded 1.0 MiB of
+1.0 GiB — 1023 of 1024 chunks unchanged (1 uploaded)".
 
 ## Snapshot file: page companion spec
 
@@ -122,28 +139,49 @@ offset  size  contents
 9       4     settings length in bytes, big-endian u32
 13      N     page settings JSON (the localStorage kw.settings export:
               distro, memory, CPUs, net, display, sound)
-13+N    rest  y4y0 data disk image bytes, to end of file
+13+N    rest  y4y0 data disk image bytes (RAW, uncompressed), to end of file
 ```
 
+The disk portion must be the raw image, never a gzip stream: gzip shifts
+every byte after an early change, so chunk hashes would all change and
+delta sync would save nothing. (The page's current Export downloads a
+`.gz` image; the page companion must produce this raw `.y4y0snap` format
+instead — see *Still open*.)
+
 - Page **export** writes this file to the agreed snapshot path; the tray
-  app's *Sync to cloud* then uploads it.
+  app's *Sync to cloud* then delta-syncs it.
 - Page **import** reads the snapshot the tray app restored to the same
   path and restores both the disk and the settings.
 - The sync state (`last_sync`, `last_action`) lives in `state.txt` next to
   the snapshot and drives the tray status line. It is not part of the
-  snapshot and is never uploaded.
+  snapshot and is never uploaded. The local manifest copy (`manifest.json`,
+  plaintext JSON) also lives next to the snapshot; its encrypted form is
+  the cloud `manifest.enc` object.
 
 ## Encryption
 
-Each upload generates a fresh random salt and nonce:
+Keys are derived with PBKDF2-HMAC-SHA256, 600,000 iterations, 32-byte key —
+once per sync for each key below, never per chunk — and objects are
+XChaCha20-Poly1305 ciphertext+tag:
 
-- Key: PBKDF2-HMAC-SHA256, 600,000 iterations, 32-byte key.
-- Cipher: XChaCha20-Poly1305 over 1 MiB chunks (the 61-byte object header
-  — magic, version, iterations, salt, nonce, plaintext length — is the
-  AEAD additional data, so header tampering also fails decryption).
-- Cloud object layout: `Y4Y0ENC1` header, then per chunk a big-endian
-  u32 ciphertext length followed by ciphertext+tag. Streaming both ways,
-  so multi-gigabyte disks are never loaded into memory.
+- Manifest object: a fresh salt and base nonce per sync, carried in its
+  61-byte `Y4Y0ENC1` header (magic, version, iterations, salt, nonce,
+  plaintext length — the header is the AEAD additional data, so header
+  tampering also fails decryption), followed by the ciphertext of the
+  manifest JSON. The salt and base nonce repeat inside the JSON
+  (`salt_hex`, `nonce_hex`) so restore can re-derive the manifest key.
+- Disk chunks: a separate stable salt/base nonce generated on the first
+  sync and carried in every manifest (`chunk_salt_hex`,
+  `chunk_base_nonce_hex`). Each chunk's nonce reuses the chunk-nonce
+  pattern with a counter derived from the chunk's own hash, and the hash
+  is the AAD. Stability is what lets chunks uploaded by earlier syncs
+  stay decryptable when a later sync uploads only the changed ones; a
+  fresh key per sync could not decrypt them. A key fingerprint in the
+  manifest (`chunk_key_check_hex`) makes a passphrase change re-upload
+  every chunk under the new key.
+
+Chunk and manifest objects are handled one at a time (at most one 1 MiB
+chunk in memory), so multi-gigabyte disks are never loaded whole.
 
 Prompts: on macOS a hidden-input dialog (works when launched from
 Finder); sync asks twice so a typo cannot lock the only cloud copy away.
@@ -154,22 +192,39 @@ the point of client-side encryption.
 
 ## Verification done
 
-- `cargo test`: PBKDF2 against the RFC 7914 vector; SigV4 against the AWS
-  documentation example signature; crypto roundtrips (empty, small, and
-  multi-chunk) plus wrong-passphrase and tamper failures; UTC date math.
-- End-to-end upload/download against a local mock S3 endpoint:
-  SHA-256 checksum of the restored snapshot identical to the original,
-  wrong-passphrase restore fails without touching the local file.
-- Stripped release binary: under 1 MiB (see build notes above; check with
-  `stat -f%z target/release/y4y0-cloud` on macOS).
+- `cargo test` (32 tests): PBKDF2 against the RFC 7914 vector; SigV4
+  against the AWS documentation example signature; SHA-256 known vectors;
+  snapshot parsing and chunk hashing/reading at chunk boundaries (short
+  final chunk, empty disk, bad magic, truncation); manifest JSON
+  roundtrips (settings with braces/quotes/whitespace, corrupt manifests)
+  and content-addressed chunk keys; delta two-sync against an in-memory
+  store (second sync uploads only the changed chunk object plus the
+  manifest, no `snapshot.enc` ever written), unchanged re-sync,
+  duplicate chunks, passphrase change, tampered chunk, and
+  wrong-passphrase restore preserving the local file; UTC date math.
+- End-to-end delta roundtrip of the release binary against a local mock
+  S3 endpoint: first sync uploaded 3 chunk objects + `manifest.enc`;
+  after changing 3 bytes in one chunk, the second sync uploaded only
+  that chunk object + manifest (1,049,421 bytes of a 2,109,497-byte
+  disk); restore after deleting the local snapshot and manifest
+  reproduced the snapshot byte-identically (matching SHA-256);
+  wrong-passphrase restore failed without touching the local file.
+- Stripped release binary: 894,992 bytes, under 1 MiB (see build notes
+  above; check with `stat -f%z target/release/y4y0-cloud` on macOS).
 
 ## Still open
 
-- **Live R2**: create the private bucket and token as above; no
-  credentials were present when this was built, so the live cloud
-  roundtrip is the remaining manual check.
-- **Page companion**: export/import of the snapshot format above in the
-  y4y0 page (separate piece, not in this repo).
+- **Live R2 token**: the private `y4y0-cloud` bucket exists (created via
+  wrangler), but creating its API token through the Cloudflare API failed
+  with `9109: Unauthorized to access requested resource` — the wrangler
+  OAuth login lacks token-creation permission. Create an Object Read &
+  Write token for the bucket in the dashboard, put its credentials in
+  `~/y4y0-cloud/config.txt` (chmod 600), then run `--check` and a
+  synthetic-snapshot `--sync`/`--restore` to prove the live roundtrip.
+- **Page companion**: export/import of the raw `.y4y0snap` format above
+  in the y4y0 page (separate piece, not in this repo). The page must
+  produce the raw disk image, not the current gzip Export, or delta
+  sync cannot work.
 - **Platforms**: macOS is the primary target (menu-bar tray via AppKit).
   Other platforms build and run the same sync logic with a polling loop
   where the native tray backend requires no run loop; treat them as

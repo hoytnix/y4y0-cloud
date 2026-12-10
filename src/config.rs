@@ -17,13 +17,17 @@
 //!   endpoint: R2_ENDPOINT, Y4Y0_R2_ENDPOINT       (default https://<account>.r2.cloudflarestorage.com)
 //!   region:   R2_REGION                           (default "auto", as R2 expects)
 //!   snapshot: Y4Y0_SNAPSHOT_PATH, Y4Y0_CLOUD_SNAPSHOT_PATH
-//!   object:   Y4Y0_CLOUD_OBJECT_KEY               (default "snapshot.enc")
+//!   manifest: Y4Y0_CLOUD_MANIFEST_PATH (local copy; default manifest.json
+//!             next to the snapshot), Y4Y0_CLOUD_MANIFEST_KEY (cloud key,
+//!             default "manifest.enc")
+//!   object:   Y4Y0_CLOUD_OBJECT_KEY               (legacy, unused: delta
+//!             sync replaced the single snapshot.enc object)
 //!   config:   Y4Y0_CLOUD_CONFIG                   (default ~/y4y0-cloud/config.txt)
 //!
 //! Config file keys mirror the bare names: account_id, access_key_id,
-//! secret_access_key, bucket, endpoint, region, object_key, snapshot_path.
-//! A relative snapshot_path in the config file is relative to the config
-//! file's folder.
+//! secret_access_key, bucket, endpoint, region, object_key, snapshot_path,
+//! manifest_key, manifest_path. A relative snapshot_path or manifest_path
+//! in the config file is relative to the config file's folder.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -32,7 +36,9 @@ use crate::util::{expand_tilde, home_dir};
 
 pub const DEFAULT_BUCKET: &str = "y4y0-cloud";
 pub const DEFAULT_OBJECT_KEY: &str = "snapshot.enc";
+pub const DEFAULT_MANIFEST_KEY: &str = crate::manifest::MANIFEST_KEY;
 pub const SNAPSHOT_FILENAME: &str = "snapshot.y4y0snap";
+pub const MANIFEST_FILENAME: &str = "manifest.json";
 pub const CONFIG_FILENAME: &str = "config.txt";
 pub const STATE_FILENAME: &str = "state.txt";
 
@@ -45,8 +51,14 @@ pub struct Config {
     pub region: String,
     /// Base URL without trailing slash, e.g. https://<account>.r2.cloudflarestorage.com
     pub endpoint_base: String,
+    /// Legacy single-object key, kept only so old config files still parse.
+    #[allow(dead_code)]
     pub object_key: String,
+    /// Cloud key of the delta-sync manifest (default "manifest.enc").
+    pub manifest_key: String,
     pub snapshot_path: PathBuf,
+    /// Local plaintext copy of the last synced/restored manifest JSON.
+    pub manifest_path: PathBuf,
     pub config_path: PathBuf,
     pub state_path: PathBuf,
 }
@@ -161,6 +173,10 @@ impl Config {
         if object_key.is_empty() {
             object_key = DEFAULT_OBJECT_KEY.to_string();
         }
+        let mut manifest_key = pick(&["Y4Y0_CLOUD_MANIFEST_KEY"], &file, "manifest_key");
+        if manifest_key.is_empty() {
+            manifest_key = DEFAULT_MANIFEST_KEY.to_string();
+        }
 
         let snapshot_path = if let Some(p) =
             first_env(&["Y4Y0_SNAPSHOT_PATH", "Y4Y0_CLOUD_SNAPSHOT_PATH"])
@@ -185,6 +201,25 @@ impl Config {
             _ => default_dir().join(STATE_FILENAME),
         };
 
+        let manifest_path = if let Some(p) = first_env(&["Y4Y0_CLOUD_MANIFEST_PATH"]) {
+            expand_tilde(&p)
+        } else if let Some(p) = file.get("manifest_path") {
+            let p = expand_tilde(p);
+            if p.is_absolute() {
+                p
+            } else {
+                match config_path.parent() {
+                    Some(dir) => dir.join(p),
+                    None => p,
+                }
+            }
+        } else {
+            match state_path.parent() {
+                Some(dir) if !dir.as_os_str().is_empty() => dir.join(MANIFEST_FILENAME),
+                _ => default_dir().join(MANIFEST_FILENAME),
+            }
+        };
+
         Config {
             account_id,
             access_key_id,
@@ -193,7 +228,9 @@ impl Config {
             region,
             endpoint_base,
             object_key,
+            manifest_key,
             snapshot_path,
+            manifest_path,
             config_path,
             state_path,
         }

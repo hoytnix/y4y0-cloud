@@ -6,20 +6,21 @@
 //! TLS stack). No AWS SDK, no async runtime.
 //!
 //! Objects are addressed path-style: `https://<account>.r2.cloudflarestorage.com/<bucket>/<key>`.
-//! Uploads use `UNSIGNED-PAYLOAD` over HTTPS so the plaintext can stream
-//! through the encryptor without hashing the whole snapshot first; the
-//! payload is still confidential and authenticated end to end (TLS plus the
-//! AEAD tag inside the encrypted object).
+//! Uploads use `UNSIGNED-PAYLOAD` over HTTPS; the payload is still
+//! confidential and authenticated end to end (TLS plus the AEAD tag inside
+//! each encrypted chunk/manifest object).
+//!
+//! Delta sync stores content-addressed chunk objects at `chunks/<sha256-hex>`
+//! plus one `manifest.enc` object (see `delta.rs`); there is no whole-
+//! snapshot object any more.
 
-use std::fs::File;
-use std::path::Path;
+use std::io::Read;
 use std::time::Duration;
 
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 
 use crate::config::Config;
-use crate::crypto::{ciphertext_len, decrypt_stream, new_salt_and_nonce, EncryptReader};
 use crate::util::{amz_dates, hex_encode, now_unix, Res};
 
 type HmacSha256 = Hmac<Sha256>;
@@ -108,7 +109,7 @@ struct SignedTarget {
 
 /// Split the configured endpoint base into request URL prefix, Host header,
 /// and canonical URI path for `<bucket>/<key>`.
-fn target(cfg: &Config) -> Res<SignedTarget> {
+fn target(cfg: &Config, key: &str) -> Res<SignedTarget> {
     let base = cfg.endpoint_base.trim_end_matches('/');
     if base.is_empty() {
         return Err(cfg.missing_message());
@@ -127,7 +128,7 @@ fn target(cfg: &Config) -> Res<SignedTarget> {
     let path = format!(
         "{prefix}/{}/{}",
         encode_segment(&cfg.bucket),
-        encode_key(&cfg.object_key)
+        encode_key(key)
     );
     Ok(SignedTarget {
         url: format!("{origin}{path}"),
@@ -212,94 +213,62 @@ fn apply_headers(
     req
 }
 
-/// Encrypt the snapshot file and upload it as the single cloud object
-/// (overwriting any previous cloud copy). Returns the plaintext length.
-pub fn upload_snapshot(cfg: &Config, passphrase: &str) -> Res<u64> {
-    if !cfg.is_configured() {
-        return Err(cfg.missing_message());
-    }
-    let file = File::open(&cfg.snapshot_path).map_err(|e| {
-        format!(
-            "cannot read the snapshot at {}: {e}. Export it from the y4y0 page first \
-             (see README, \"page companion\").",
-            cfg.snapshot_path.display()
-        )
-    })?;
-    let plain_len = file
-        .metadata()
-        .map_err(|e| format!("cannot stat the snapshot: {e}"))?
-        .len();
-    let (salt, nonce) = new_salt_and_nonce()?;
-    let reader = EncryptReader::new(file, passphrase, plain_len, salt, nonce);
-    let content_length = ciphertext_len(plain_len);
-
-    let target = target(cfg)?;
-    let headers = sign_request(
-        cfg,
-        "PUT",
-        &target,
-        &[(
-            "content-length".to_string(),
-            content_length.to_string(),
-        )],
-    );
-    let req = apply_headers(agent().put(&target.url), &headers);
-    // send() owns and drives the encrypting reader to EOF on this thread.
-    req.send(reader)
-        .map_err(|e| http_error(e, "upload to cloud"))?;
-    Ok(plain_len)
+/// Minimal object storage delta sync needs: put/get one whole object.
+/// Chunk objects are at most one 1 MiB chunk plus tag; the manifest is small.
+pub trait ObjectStore {
+    fn put(&self, key: &str, bytes: &[u8]) -> Res<()>;
+    fn get(&self, key: &str) -> Res<Vec<u8>>;
 }
 
-/// Download the cloud object, decrypt it, and atomically replace the local
-/// snapshot file. Returns the plaintext (snapshot) length.
-pub fn download_snapshot(cfg: &Config, passphrase: &str) -> Res<u64> {
-    if !cfg.is_configured() {
-        return Err(cfg.missing_message());
-    }
-    let target = target(cfg)?;
-    let headers = sign_request(cfg, "GET", &target, &[]);
-    let req = apply_headers(agent().get(&target.url), &headers);
-    let resp = req.call().map_err(|e| http_error(e, "download from cloud"))?;
-
-    if let Some(parent) = cfg.snapshot_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
-        }
-    }
-    let tmp_path = tmp_path_for(&cfg.snapshot_path);
-    let plain_len = {
-        let mut src = resp.into_reader();
-        let mut tmp = File::create(&tmp_path)
-            .map_err(|e| format!("cannot write {}: {e}", tmp_path.display()))?;
-        match decrypt_stream(&mut src, &mut tmp, passphrase) {
-            Ok(n) => n,
-            Err(e) => {
-                drop(tmp);
-                let _ = std::fs::remove_file(&tmp_path);
-                return Err(e);
-            }
-        }
-    };
-    std::fs::rename(&tmp_path, &cfg.snapshot_path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp_path);
-        format!(
-            "cannot install restored snapshot at {}: {e}",
-            cfg.snapshot_path.display()
-        )
-    })?;
-    Ok(plain_len)
+/// [`ObjectStore`] backed by the R2 S3-compatible endpoint in `cfg`.
+pub struct R2Store {
+    cfg: Config,
 }
 
-fn tmp_path_for(snapshot: &Path) -> std::path::PathBuf {
-    let mut name = snapshot
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "snapshot.y4y0snap".to_string());
-    name.push_str(".tmp");
-    match snapshot.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
-        _ => std::path::PathBuf::from(name),
+impl R2Store {
+    pub fn new(cfg: &Config) -> Self {
+        Self { cfg: cfg.clone() }
+    }
+}
+
+impl ObjectStore for R2Store {
+    fn put(&self, key: &str, bytes: &[u8]) -> Res<()> {
+        let cfg = &self.cfg;
+        if !cfg.is_configured() {
+            return Err(cfg.missing_message());
+        }
+        let target = target(cfg, key)?;
+        let headers = sign_request(
+            cfg,
+            "PUT",
+            &target,
+            &[(
+                "content-length".to_string(),
+                bytes.len().to_string(),
+            )],
+        );
+        let req = apply_headers(agent().put(&target.url), &headers);
+        req.send(bytes)
+            .map_err(|e| http_error(e, &format!("upload of {key} to cloud")))?;
+        Ok(())
+    }
+
+    fn get(&self, key: &str) -> Res<Vec<u8>> {
+        let cfg = &self.cfg;
+        if !cfg.is_configured() {
+            return Err(cfg.missing_message());
+        }
+        let target = target(cfg, key)?;
+        let headers = sign_request(cfg, "GET", &target, &[]);
+        let req = apply_headers(agent().get(&target.url), &headers);
+        let resp = req
+            .call()
+            .map_err(|e| http_error(e, &format!("download of {key} from cloud")))?;
+        let mut buf = Vec::new();
+        resp.into_reader()
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("cannot read the downloaded {key} object: {e}"))?;
+        Ok(buf)
     }
 }
 
@@ -338,6 +307,29 @@ mod tests {
             ),
             "got: {auth}"
         );
+    }
+
+    #[test]
+    fn target_paths_for_chunk_and_manifest() {
+        let cfg = Config {
+            account_id: "acct".to_string(),
+            access_key_id: "k".to_string(),
+            secret_access_key: "s".to_string(),
+            bucket: "y4y0-cloud".to_string(),
+            region: "auto".to_string(),
+            endpoint_base: "http://127.0.0.1:9000".to_string(),
+            object_key: "snapshot.enc".to_string(),
+            manifest_key: "manifest.enc".to_string(),
+            snapshot_path: "snapshot.y4y0snap".into(),
+            manifest_path: "manifest.json".into(),
+            config_path: "config.txt".into(),
+            state_path: "state.txt".into(),
+        };
+        let t = target(&cfg, "chunks/abc123").unwrap();
+        assert_eq!(t.url, "http://127.0.0.1:9000/y4y0-cloud/chunks/abc123");
+        assert_eq!(t.canonical_uri, "/y4y0-cloud/chunks/abc123");
+        let t = target(&cfg, &cfg.manifest_key).unwrap();
+        assert_eq!(t.url, "http://127.0.0.1:9000/y4y0-cloud/manifest.enc");
     }
 
     #[test]
