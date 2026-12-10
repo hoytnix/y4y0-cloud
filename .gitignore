@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 Michael Hoyt
+/target/
+.DS_Store
+# Local state that must never be committed (secrets, snapshots, sync state).
+config.txt
+state.txt
+*.y4y0snap
+*.y4y0snap.tmp
+snapshot.enc

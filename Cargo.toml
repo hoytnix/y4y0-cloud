@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 Michael Hoyt
+
+[package]
+name = "y4y0-cloud"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.92"
+description = "Manual system-tray sync of the y4y0 snapshot (data disk + page settings) to a private Cloudflare R2 bucket, encrypted with a passphrase."
+license = "GPL-2.0-or-later"
+
+[[bin]]
+name = "y4y0-cloud"
+path = "src/main.rs"
+
+# Deliberately minimal, blocking-I/O dependencies to stay under 1 MB stripped:
+# - tray-icon (with muda menus) for the native tray icon and context menu
+# - ureq with native-tls (system TLS) instead of reqwest/rustls/ring
+# - chacha20poly1305 (XChaCha20-Poly1305 AEAD) for snapshot encryption
+# - sha2 + hmac for PBKDF2 key derivation and SigV4 signing
+# No async runtime, no webview, no AWS SDK.
+[dependencies]
+tray-icon = { version = "0.27", default-features = false }
+ureq = { version = "2", default-features = false, features = ["native-tls"] }
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+sha2 = { version = "0.10", default-features = false }
+hmac = { version = "0.12", default-features = false }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSRunningApplication"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSRunLoop", "NSDate"] }
+
+# Size-first release profile: the stripped binary must stay under 1 MiB.
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+incremental = false
+debug = false
