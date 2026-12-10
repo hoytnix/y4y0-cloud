@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use config::{load_state, save_state, status_text, Config};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
-use tray_icon::{Icon, TrayIconBuilder};
+use tray_icon::{Icon, TrayIconBuilder, TrayIconEvent};
 use util::{human_bytes, now_unix, Res};
 
 const VERSION: &str = "0.1.0";
@@ -209,12 +209,15 @@ struct OpOutcome {
     bucket: String,
 }
 
-/// Run the tray app until Quit. On macOS this pumps the NSRunLoop directly
-/// (100 ms slices) so muda menu actions fire without pulling in a windowing
-/// crates' event loop; other platforms poll the same channels.
+/// Run the tray app until Quit. On macOS this finishes launching the
+/// NSApplication and pumps its event queue in 100 ms slices (the same
+/// nextEventMatchingMask/sendEvent/updateWindows cycle `[NSApp run]` uses)
+/// so status-item clicks are delivered and muda menu actions fire, without
+/// pulling in a windowing crate's event loop; other platforms poll the
+/// same channels.
 fn tray_main() -> i32 {
     #[cfg(target_os = "macos")]
-    let run_loop = crate::platform::setup_macos();
+    let mac_app = crate::platform::setup_macos();
 
     let cfg = Config::resolve();
     let status_item = MenuItem::builder()
@@ -263,7 +266,7 @@ fn tray_main() -> i32 {
             return 1;
         }
     };
-    let _tray = match TrayIconBuilder::new()
+    let mut _tray = match TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_icon_templated(icon)
         .with_tooltip("y4y0 Cloud")
@@ -277,6 +280,17 @@ fn tray_main() -> i32 {
             return 1;
         }
     };
+    #[cfg(target_os = "macos")]
+    {
+        // Run one event-pump slice now that launching has finished, then
+        // refresh the tray click view's frame: tray-icon sizes that subview
+        // from the status button frame at creation time, before the first
+        // display cycle has laid the button out. Re-setting the (unchanged)
+        // tooltip makes tray-icon resync the frame to the laid-out button.
+        crate::platform::pump_macos(&mac_app);
+        let _ = _tray.set_tooltip(Some("y4y0 Cloud"));
+        crate::platform::log_tray_geometry(&_tray);
+    }
     eprintln!("y4y0-cloud: tray icon ready (right-click or click for Sync / Restore / Quit)");
 
     let (tx, rx) = mpsc::channel::<OpOutcome>();
@@ -284,12 +298,26 @@ fn tray_main() -> i32 {
 
     loop {
         #[cfg(target_os = "macos")]
-        crate::platform::pump_macos(&run_loop);
+        crate::platform::pump_macos(&mac_app);
         #[cfg(not(target_os = "macos"))]
         std::thread::sleep(Duration::from_millis(100));
 
+        // Tray clicks (diagnostic: proves whether clicks reach the tray icon
+        // at all; the menu itself is opened by the tray-icon crate).
+        while let Ok(event) = TrayIconEvent::receiver().try_recv() {
+            if let TrayIconEvent::Click {
+                button,
+                button_state,
+                ..
+            } = event
+            {
+                eprintln!("y4y0-cloud: tray click {button:?} ({button_state:?})");
+            }
+        }
+
         // Menu commands.
         while let Ok(event) = MenuEvent::receiver().try_recv() {
+            eprintln!("y4y0-cloud: menu event {}", event.id().0);
             match event.id().0.as_str() {
                 "quit" => return 0,
                 "sync" | "restore" => {
@@ -357,23 +385,77 @@ fn tray_main() -> i32 {
 #[cfg(target_os = "macos")]
 mod platform {
     use objc2::MainThreadMarker;
-    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
-    use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSRunLoop};
+    use objc2_app_kit::{NSEventMask, NSApplication, NSApplicationActivationPolicy};
+    use objc2_foundation::{NSDate, NSDefaultRunLoopMode};
 
-    /// Make this a menu-bar accessory app (no Dock icon) and return the run loop.
-    pub fn setup_macos() -> objc2::rc::Retained<NSRunLoop> {
+    /// Make this a menu-bar accessory app (no Dock icon), finish launching
+    /// it, and return the application.
+    ///
+    /// Finishing launch is not optional: creating the shared NSApplication
+    /// and an NSStatusItem is enough for the icon to appear in the menu
+    /// bar, but mouse events for the status item are only pulled off the
+    /// AppKit event queue and delivered to the status item view once the
+    /// application has finished launching and its event loop is being
+    /// pumped (see `pump_macos`). That was the bug: the icon showed, but
+    /// left- and right-clicks reached no handler, so tray-icon's click
+    /// view never opened the menu.
+    pub fn setup_macos() -> objc2::rc::Retained<NSApplication> {
         let mtm = MainThreadMarker::new().expect("tray must start on the main thread");
         let app = NSApplication::sharedApplication(mtm);
         app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
-        NSRunLoop::currentRunLoop()
+        app.finishLaunching();
+        app
     }
 
-    /// Run the NSRunLoop for ~100 ms so AppKit can deliver tray menu events.
-    pub fn pump_macos(run_loop: &objc2::rc::Retained<NSRunLoop>) {
+    /// Pump the AppKit event queue for ~100 ms: pull events with
+    /// `nextEventMatchingMask` (which also spins the run loop until the
+    /// deadline) and dispatch each with `sendEvent`, updating windows
+    /// after each one. This is the cycle `[NSApp run]` performs;
+    /// reproducing it in short slices lets tray clicks (including the
+    /// nested menu-tracking loop tray-icon starts from its mouseDown
+    /// handler) be delivered while the caller still polls its channels
+    /// between slices. Spinning the bare NSRunLoop alone does not deliver
+    /// status-item mouse events.
+    pub fn pump_macos(app: &objc2::rc::Retained<NSApplication>) {
         let deadline = NSDate::dateWithTimeIntervalSinceNow(0.1);
         // SAFETY: NSDefaultRunLoopMode is a process-lifetime constant string.
         let mode = unsafe { NSDefaultRunLoopMode };
-        run_loop.runMode_beforeDate(mode, &deadline);
+        while let Some(event) = app.nextEventMatchingMask_untilDate_inMode_dequeue(
+            NSEventMask::all(),
+            Some(&deadline),
+            mode,
+            true,
+        ) {
+            app.sendEvent(&event);
+            app.updateWindows();
+        }
+        app.updateWindows();
+    }
+
+    /// Log the status item button geometry once at startup. The tray-icon
+    /// crate sizes its click-receiving subview from the button frame at
+    /// creation time, so a sane size and window here rule out "the click
+    /// view has no area to receive clicks".
+    pub fn log_tray_geometry(tray: &tray_icon::TrayIcon) {
+        let mtm = MainThreadMarker::new().expect("tray must start on the main thread");
+        match tray.ns_status_item() {
+            Some(item) => match item.button(mtm) {
+                Some(button) => {
+                    let frame = button.frame();
+                    eprintln!(
+                        "y4y0-cloud: tray button frame {:.0}x{:.0} at ({:.0},{:.0}), \
+                         window: {}",
+                        frame.size.width,
+                        frame.size.height,
+                        frame.origin.x,
+                        frame.origin.y,
+                        button.window().is_some(),
+                    );
+                }
+                None => eprintln!("y4y0-cloud: tray status item has no button"),
+            },
+            None => eprintln!("y4y0-cloud: tray has no status item"),
+        }
     }
 }
 

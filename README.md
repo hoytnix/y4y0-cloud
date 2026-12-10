@@ -45,12 +45,17 @@ cargo build --release
 
 The release profile is size-first (`opt-level = "z"`, fat LTO,
 `panic = "abort"`, stripped, single codegen unit). The stripped binary is
-878,256 bytes (858 KiB, under the 1 MiB budget): blocking I/O only, with `tray-icon`
+878,272 bytes (858 KiB, under the 1 MiB budget): blocking I/O only, with `tray-icon`
 (native tray + `muda` menus), `ureq` over the system TLS stack (no
 `reqwest`, no Rustls/ring), hand-rolled SigV4 signing for R2 (no AWS SDK,
 no async runtime), and `chacha20poly1305` + `sha2`/`hmac` for encryption.
-On macOS the app pumps the `NSRunLoop` directly in 100 ms slices instead
-of pulling in a windowing toolkit's event loop.
+On macOS the app finishes launching `NSApplication` (accessory policy, no
+Dock icon) and pumps the AppKit event queue (`nextEventMatchingMask`,
+`sendEvent`, `updateWindows`) in 100 ms slices instead of pulling in a
+windowing toolkit's event loop. Spinning the bare `NSRunLoop` alone is not
+enough: status-item clicks are only delivered through the application event
+queue, so with the bare run loop the icon showed but clicking it (left or
+right) never opened the menu.
 
 There are also terminal flags running the same operations (useful for
 setup checks and scripts):

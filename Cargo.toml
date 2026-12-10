@@ -28,7 +28,7 @@ hmac = { version = "0.12", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSRunningApplication"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSRunningApplication", "NSEvent", "NSResponder", "NSStatusItem", "NSView"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSRunLoop", "NSDate"] }
 
 # Size-first release profile: the stripped binary must stay under 1 MiB.
