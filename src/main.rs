@@ -457,9 +457,13 @@ fn tray_main() -> i32 {
             return 1;
         }
     };
-    let mut _tray = match TrayIconBuilder::new()
-        .with_menu(Box::new(menu))
-        .with_icon_templated(icon)
+    // Template icons are macOS-only in tray-icon; other platforms use the plain icon.
+    let builder = TrayIconBuilder::new().with_menu(Box::new(menu));
+    #[cfg(target_os = "macos")]
+    let builder = builder.with_icon_templated(icon);
+    #[cfg(not(target_os = "macos"))]
+    let builder = builder.with_icon(icon);
+    let mut _tray = match builder
         .with_tooltip("y4y0 Cloud")
         .with_menu_on_left_click(true)
         .with_menu_on_right_click(true)

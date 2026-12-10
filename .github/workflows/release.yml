@@ -1,0 +1,232 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 Michael Hoyt
+#
+# Release: on a pushed version tag (v*, e.g. v0.1.0), verify the tag
+# version matches Cargo.toml (a mistyped tag must not ship a mismatched
+# package), then build the app for aarch64 Linux in two variants and
+# publish a GitHub Release for the tag with both packages attached:
+#
+#   Debian  aarch64-unknown-linux-gnu (glibc), packaged by hand with
+#           dpkg-deb as y4y0-cloud_<version>_arm64.deb
+#   Alpine  aarch64-unknown-linux-musl (musl), packaged with abuild
+#           from packaging/APKBUILD as y4y0-cloud-<version>-r0.apk
+#
+# Each package installs the binary as /usr/bin/y4y0-cloud plus the
+# README and license under /usr/share/doc/y4y0-cloud/. On Linux the
+# app is the CLI sync tool (--sync, --restore, --check, --login,
+# --logout); there is no service unit and no autostart. The raw
+# binaries ride along as release assets next to the packages.
+#
+# Both builds enable tray-icon's `ksni` backend (--features
+# tray-icon/ksni): tray-icon does not compile on Linux without a
+# backend feature, and ksni is pure Rust, so neither build needs GTK.
+# The builds run natively on arm64 runners (ubuntu-24.04-arm); the
+# Alpine build runs in an alpine:3.23 linux/arm64 container on that
+# host so cargo links against musl OpenSSL natively. abuild refuses
+# to run as root, so the container build runs as a throwaway builder
+# user and signs with a throwaway key; install the .apk with
+# `apk add --allow-untrusted` (the Debian .deb needs no such flag).
+#
+# Pushes to main do not trigger this workflow. The repository must be
+# pushed to GitHub (with a remote) before it can run at all.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check:
+    name: Check the tag version matches Cargo.toml
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Refuse a tag that disagrees with Cargo.toml
+        id: check
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          cargo_version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          version_re='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'
+          if [[ ! "$tag" =~ $version_re ]]; then
+            echo "::error::tag $GITHUB_REF_NAME is not a version tag (expected v<major>.<minor>.<patch>)"
+            exit 1
+          fi
+          if [ -z "$cargo_version" ]; then
+            echo "::error::no version found in Cargo.toml"
+            exit 1
+          fi
+          if [ "$tag" != "$cargo_version" ]; then
+            echo "::error::tag version $tag does not match Cargo.toml version $cargo_version; bump Cargo.toml (and src/main.rs VERSION) or retag"
+            exit 1
+          fi
+          echo "version=$tag" >> "$GITHUB_OUTPUT"
+
+  deb:
+    name: Build Debian package (arm64, glibc)
+    needs: check
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            build-essential pkg-config libssl-dev file
+      - name: Install Rust (stable, native aarch64)
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain stable \
+              --no-modify-path
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Build the glibc binary
+        run: cargo build --release --locked --target aarch64-unknown-linux-gnu --features tray-icon/ksni
+      - name: Smoke-test the binary
+        run: |
+          BIN=target/aarch64-unknown-linux-gnu/release/y4y0-cloud
+          file "$BIN" | grep -q "ARM aarch64"
+          "$BIN" --version | grep -qx "y4y0-cloud $VERSION"
+          "$BIN" --check > /tmp/y4y0-check.out 2>&1 || true
+          grep -q "configuration check" /tmp/y4y0-check.out
+      - name: Assemble the .deb
+        run: |
+          ROOT="$PWD/pkgroot"
+          rm -rf "$ROOT" dist
+          mkdir -p "$ROOT/DEBIAN" "$ROOT/usr/bin" \
+            "$ROOT/usr/share/doc/y4y0-cloud" dist
+          install -m 0755 target/aarch64-unknown-linux-gnu/release/y4y0-cloud \
+            "$ROOT/usr/bin/y4y0-cloud"
+          install -m 0644 README.md "$ROOT/usr/share/doc/y4y0-cloud/README.md"
+          install -m 0644 LICENSE "$ROOT/usr/share/doc/y4y0-cloud/copyright"
+          SIZE="$(du -sk "$ROOT/usr" | cut -f 1)"
+          printf '%s\n' \
+            "Package: y4y0-cloud" \
+            "Version: $VERSION" \
+            "Section: utils" \
+            "Priority: optional" \
+            "Architecture: arm64" \
+            "Maintainer: Michael Hoyt" \
+            "Depends: libc6 (>= 2.34), libssl3, ca-certificates" \
+            "Installed-Size: $SIZE" \
+            "Homepage: https://github.com/hoytnix/y4y0-cloud" \
+            "Description: Manual sync of the y4y0 snapshot via the y4y0 Cloud service" \
+            " y4y0-cloud syncs the y4y0 snapshot (data disk and page settings) to the" \
+            " y4y0 Cloud service, encrypted with a passphrase. On Linux it runs as a" \
+            " CLI tool: --sync, --restore, --check, --login and --logout." \
+            "License: GPL-2.0-or-later (see /usr/share/doc/y4y0-cloud/copyright)." \
+            > "$ROOT/DEBIAN/control"
+          dpkg-deb --build --root-owner-group "$ROOT" \
+            "dist/y4y0-cloud_${VERSION}_arm64.deb"
+          cp target/aarch64-unknown-linux-gnu/release/y4y0-cloud \
+            "dist/y4y0-cloud-${VERSION}-aarch64-unknown-linux-gnu"
+      - name: Verify the package and install it
+        run: |
+          DEB="dist/y4y0-cloud_${VERSION}_arm64.deb"
+          dpkg-deb --info "$DEB" | grep -qx " Architecture: arm64"
+          dpkg-deb --info "$DEB" | grep -qx " Version: $VERSION"
+          dpkg-deb --contents "$DEB" | grep -q "./usr/bin/y4y0-cloud"
+          sudo apt-get install -y "./$DEB"
+          file /usr/bin/y4y0-cloud | grep -q "ARM aarch64"
+          /usr/bin/y4y0-cloud --version | grep -qx "y4y0-cloud $VERSION"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: deb
+          path: dist
+
+  apk:
+    name: Build Alpine package (aarch64, musl)
+    needs: check
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Write the in-container build script
+        run: |
+          printf '%s\n' \
+            '#!/bin/bash' \
+            'set -euo pipefail' \
+            'export HOME=/home/builder' \
+            'export PATH="$HOME/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"' \
+            'export SUDO=sudo' \
+            'curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path' \
+            'abuild-keygen -ani' \
+            'cd /work' \
+            'abuild' \
+            'mkdir -p /work/dist' \
+            'find "$HOME/packages" -name "y4y0-cloud-*-r0.apk" -exec cp {} /work/dist/ \;' \
+            'cp /work/target/release/y4y0-cloud "/work/dist/y4y0-cloud-$VERSION-aarch64-unknown-linux-musl"' \
+            > .apk-build.sh
+      - name: Build and smoke-test in an Alpine aarch64 container
+        run: |
+          docker run --rm --platform linux/arm64 \
+            -v "$GITHUB_WORKSPACE:/work" -w /work \
+            -e VERSION="$VERSION" \
+            alpine:3.23 sh -c '
+            set -eu
+            apk add --no-cache abuild bash build-base ca-certificates curl \
+              file openssl-dev openssl-libs-static pkgconf sudo
+            adduser -D -h /home/builder -s /bin/bash builder
+            mkdir -p /home/builder
+            chown builder:builder /home/builder
+            printf "%s\n" "builder ALL=(ALL) NOPASSWD: ALL" \
+              > /etc/sudoers.d/builder
+            cp /work/packaging/APKBUILD /work/APKBUILD
+            sed -i "s/^pkgver=.*/pkgver=$VERSION/" /work/APKBUILD
+            mkdir -p /work/dist
+            chmod -R a+rwX /work
+            su -s /bin/bash - builder \
+              -c "VERSION=$VERSION bash /work/.apk-build.sh"
+            apk add --allow-untrusted /work/dist/y4y0-cloud-*-r0.apk
+            file /usr/bin/y4y0-cloud | grep -q "ARM aarch64"
+            /usr/bin/y4y0-cloud --version | grep -qx "y4y0-cloud $VERSION"
+            /usr/bin/y4y0-cloud --check > /tmp/y4y0-check.out 2>&1 || true
+            grep -q "configuration check" /tmp/y4y0-check.out
+            '
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: apk
+          path: dist
+
+  release:
+    name: Publish the GitHub release
+    needs: [deb, apk]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create the release for the tag and upload the packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          ls -l dist
+          ls dist/y4y0-cloud_*_arm64.deb dist/y4y0-cloud-*-r0.apk
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" \
+              --verify-tag --title "$TAG" --generate-notes
+          fi

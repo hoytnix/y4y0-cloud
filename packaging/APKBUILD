@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 Michael Hoyt
+#
+# Alpine package recipe for the aarch64 musl build. The release workflow
+# (.github/workflows/release.yml) stamps pkgver from the pushed tag
+# (after checking it matches Cargo.toml) and runs abuild in an Alpine
+# aarch64 container; the Rust toolchain there comes from rustup, so
+# makedepends lists only the apk-provided build requirements.
+pkgname=y4y0-cloud
+pkgver=0.1.0
+pkgrel=0
+pkgdesc="Manual sync of the y4y0 snapshot via the y4y0 Cloud service"
+url="https://github.com/hoytnix/y4y0-cloud"
+arch="aarch64"
+license="GPL-2.0-or-later"
+depends="ca-certificates-bundle"
+makedepends="build-base pkgconf openssl-dev openssl-libs-static"
+source=""
+builddir="$startdir"
+# abuild defaults $srcdir to $startdir/src, which is the Rust source tree
+# here; keep abuild's scratch directory out of it.
+srcdir="$startdir/.abuild-src"
+
+build() {
+	export PATH="$HOME/.cargo/bin:$PATH"
+	cd "$startdir" || return 1
+	# tray-icon needs a Linux backend feature to compile at all; ksni is
+	# pure Rust (no GTK), which keeps the musl build self-contained.
+	cargo build --release --locked --features tray-icon/ksni || return 1
+}
+
+package() {
+	install -Dm755 "$startdir/target/release/y4y0-cloud" \
+		"$pkgdir/usr/bin/y4y0-cloud" || return 1
+	install -Dm644 "$startdir/README.md" \
+		"$pkgdir/usr/share/doc/$pkgname/README.md" || return 1
+	install -Dm644 "$startdir/LICENSE" \
+		"$pkgdir/usr/share/doc/$pkgname/LICENSE" || return 1
+}
