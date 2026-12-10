@@ -38,7 +38,7 @@ use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIconBuilder, TrayIconEvent};
 use util::{human_bytes, now_unix, Res};
 
-const VERSION: &str = "0.1.0";
+const VERSION: &str = "0.1.1";
 const USAGE: &str = "\
 y4y0-cloud — manual tray sync of the y4y0 snapshot via the y4y0 Cloud service
 
