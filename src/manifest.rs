@@ -4,7 +4,8 @@
 //! The delta-sync manifest: one JSON object listing every disk chunk's
 //! SHA-256 hash in disk order, plus disk/chunk sizes and the page settings.
 //!
-//! In R2 the manifest lives at `manifest.enc`: the 61-byte `crypto` header
+//! Via the service the manifest object is `manifest.enc` (stored
+//! server-side under `users/<username>/manifest.enc`): the 61-byte `crypto` header
 //! (which carries a fresh per-manifest salt and base nonce, so restore can
 //! re-derive the manifest key before decrypting anything) followed by the
 //! XChaCha20-Poly1305 ciphertext of this JSON. The JSON repeats `salt_hex` /
@@ -24,7 +25,8 @@
 //! (`manifest.json`) so sync knows which chunk hashes are already in the
 //! cloud without downloading anything.
 //!
-//! Chunk objects live at `chunks/<sha256-hex>` and hold only ciphertext.
+//! Chunk objects live at `chunks/<sha256-hex>` (server-side:
+//! `users/<username>/chunks/<sha256-hex>`) and hold only ciphertext.
 //! The JSON is hand-rolled (no serde dependency, for the size budget):
 //! `settings` is embedded verbatim, and `settings_hex` carries the exact
 //! same bytes losslessly (restore prefers the hex form). Parsing runs on

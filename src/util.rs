@@ -40,15 +40,6 @@ pub fn breakdown_utc(secs: u64) -> (i64, u32, u32, u32, u32, u32) {
     (year, month, day, hour, minute, second)
 }
 
-/// SigV4 timestamps: ("YYYYMMDDTHHMMSSZ", "YYYYMMDD"), both UTC.
-pub fn amz_dates(secs: u64) -> (String, String) {
-    let (y, mo, d, h, mi, s) = breakdown_utc(secs);
-    (
-        format!("{y:04}{mo:02}{d:02}T{h:02}{mi:02}{s:02}Z"),
-        format!("{y:04}{mo:02}{d:02}"),
-    )
-}
-
 /// Human status-line timestamp: "2026-12-10 12:34 UTC".
 pub fn fmt_status_time(secs: u64) -> String {
     let (y, mo, d, h, mi, _) = breakdown_utc(secs);
@@ -158,11 +149,7 @@ mod tests {
     }
 
     #[test]
-    fn amz_format() {
-        assert_eq!(
-            amz_dates(0),
-            ("19700101T000000Z".to_string(), "19700101".to_string())
-        );
+    fn status_format() {
         assert_eq!(fmt_status_time(0), "1970-01-01 00:00 UTC");
         assert_eq!(human_bytes(512), "512 B");
         assert_eq!(human_bytes(1 << 20), "1.0 MiB");

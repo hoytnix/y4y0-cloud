@@ -14,26 +14,40 @@ one snapshot file:
 - the page settings (the `kw.settings` JSON from localStorage: distro,
   memory, CPUs, network, display, sound).
 
-This app moves that snapshot file to and from a separate **private**
-Cloudflare R2 bucket, encrypted with a passphrase you supply. The cloud
-copy never holds the disk raw: only ciphertext is uploaded, because the
-disk contains secrets (API keys, config, models). Do not use the public
-`y4y0-mirror` release bucket for this.
+This app moves that snapshot file to and from the **y4y0 Cloud
+service** (`~/Dev/y4y0-cloud-service`: a Cloudflare Worker with D1
+accounts), encrypted with a passphrase you supply. You sign in with an
+account username and password; the service holds the storage access
+server-side through its R2 binding to the existing **private**
+`y4y0-cloud` bucket, and mediates every object into your own prefix
+(`users/<username>/…`) — this app holds no R2 credentials and never
+talks to R2 directly. The cloud copy never holds the disk raw: only
+ciphertext is uploaded, because the disk contains secrets (API keys,
+config, models). Do not use the public `y4y0-mirror` release bucket
+for this. The account password and the sync passphrase are different
+secrets: the first signs you in, the second (known only to you)
+encrypts the snapshot data; the service never sees it.
 
 ## Tray menu
 
 Clicking the tray icon (a cloud glyph in the macOS menu bar) opens:
 
-- `Last sync: …` — status line for the last successful sync/restore (or `never`)
+- `Last sync: … — <username>` — status line for the last successful
+  sync/restore (or `never`), plus the signed-in account (or
+  `not signed in`)
 - `Sync to cloud` — delta sync: upload only the disk chunks that changed,
   then the manifest (the result reports bytes uploaded vs. disk size)
 - `Restore from cloud` — download the manifest and its chunks, decrypt
   them, and replace the local snapshot for the page to import
+- `Sign out` — revoke the session on the service and delete the local
+  session token (the next sync prompts for sign-in again)
 - `Quit y4y0 Cloud`
 
-Sync actions are manual only. While a transfer runs, the status line shows
-progress (`Syncing to cloud…`); failures appear as a dialog with the exact
-reason, and a missing R2 configuration dialog lists what to set up.
+Sync actions are manual only. The first operation after launch (or
+after sign-out/expiry) prompts for the account username and password;
+an unused username creates its account on that first sign-in. While a
+transfer runs, the status line shows progress (`Syncing to cloud…`);
+failures appear as a dialog with the exact reason.
 
 ## Build
 
@@ -46,10 +60,12 @@ cargo build --release
 
 The release profile is size-first (`opt-level = "z"`, fat LTO,
 `panic = "abort"`, stripped, single codegen unit). The stripped binary is
-894,992 bytes (874 KiB, under the 1 MiB budget): blocking I/O only, with `tray-icon`
+914,384 bytes (893 KiB, under the 1 MiB budget): blocking I/O only, with `tray-icon`
 (native tray + `muda` menus), `ureq` over the system TLS stack (no
-`reqwest`, no Rustls/ring), hand-rolled SigV4 signing for R2 (no AWS SDK,
-no async runtime), and `chacha20poly1305` + `sha2`/`hmac` for encryption.
+`reqwest`, no Rustls/ring; the service API is HTTPS + Bearer token,
+with the `native-tls` connector passed explicitly), hand-rolled JSON
+(no serde, no async runtime, no AWS SDK, no request signing), and
+`chacha20poly1305` + `sha2`/`hmac` for encryption.
 On macOS the app finishes launching `NSApplication` (accessory policy, no
 Dock icon) and pumps the AppKit event queue (`nextEventMatchingMask`,
 `sendEvent`, `updateWindows`) in 100 ms slices instead of pulling in a
@@ -62,55 +78,67 @@ There are also terminal flags running the same operations (useful for
 setup checks and scripts):
 
 ```sh
-./target/release/y4y0-cloud --check     # resolved settings, secrets hidden
+./target/release/y4y0-cloud --check     # service sign-in state + settings, secrets hidden
+./target/release/y4y0-cloud --login     # sign in now (stores the session token)
+./target/release/y4y0-cloud --logout    # revoke the session and sign out
 ./target/release/y4y0-cloud --sync      # upload now
 ./target/release/y4y0-cloud --restore   # download now
 ./target/release/y4y0-cloud --help
 ```
 
-## Configure R2 (manual, one time)
+## Sign in (accounts)
 
-Credentials are never hardcoded or committed. Either export environment
-variables before launching, or create `~/y4y0-cloud/config.txt` (keep it
-`chmod 600`; it is covered by this repo's `.gitignore`).
+There is nothing to configure for storage access: the service URL has
+a built-in default (the deployed service). Sign in with an account
+username and password — in the tray, the first Sync/Restore after
+launch prompts for them; in a terminal, `--login` does the same. Pick
+any unused username (3–32 chars: a-z, 0-9, `-`, `_`) and a password:
+if the username has no account yet, that first sign-in creates it.
+Later operations reuse the stored session token (30-day expiry)
+without prompting until it expires, is revoked, or you choose
+**Sign out**.
 
-1. In Cloudflare, create a **private** R2 bucket named `y4y0-cloud` and an
-   API token with **Object Read & Write** for it. Creating that token via
-   the Cloudflare API needs a login with token-creation permission (the
-   wrangler OAuth login does not have it), so create the token in the
-   dashboard (R2 → API tokens) scoped to this bucket.
-2. Provide the three settings (environment shown; config file keys in
-   parentheses):
+The session token lives in `session.txt` next to `config.txt`
+(`~/y4y0-cloud/` by default), written with mode 0600. It is covered by
+this repo's `.gitignore`: never commit or share it — anyone holding it
+can use your cloud prefix until it expires or you sign out. The
+account password itself is never stored on this machine.
 
-   ```sh
-   export R2_ACCOUNT_ID=<your-account-id>            # account_id=
-   export R2_ACCESS_KEY_ID=<token-access-key-id>     # access_key_id=
-   export R2_SECRET_ACCESS_KEY=<token-secret>        # secret_access_key=
-   ```
+For scripts, provide the credentials through the environment instead
+of the prompts (both variables together):
 
-   Or `~/y4y0-cloud/config.txt`:
+```sh
+export Y4Y0_CLOUD_USERNAME=<username>
+export Y4Y0_CLOUD_PASSWORD=<account-password>
+```
 
-   ```ini
-   account_id=<your-account-id>
-   access_key_id=<token-access-key-id>
-   secret_access_key=<token-secret>
-   ```
+Verify with `./target/release/y4y0-cloud --check` (exit 0 only when
+signed in), then launch the tray app.
 
-3. Verify with `./target/release/y4y0-cloud --check`, then launch the tray app.
-
-Optional settings (environment / config key / default):
+Optional settings (environment / config key / default; the config file
+is `~/y4y0-cloud/config.txt` unless `Y4Y0_CLOUD_CONFIG` points
+elsewhere):
 
 | Setting | Env var(s) | Config key | Default |
 | --- | --- | --- | --- |
-| Bucket | `R2_BUCKET`, `Y4Y0_CLOUD_BUCKET` | `bucket` | `y4y0-cloud` |
-| Endpoint | `R2_ENDPOINT`, `Y4Y0_R2_ENDPOINT` | `endpoint` | `https://<account>.r2.cloudflarestorage.com` |
-| Region (SigV4) | `R2_REGION` | `region` | `auto` |
-| Manifest key (cloud) | `Y4Y0_CLOUD_MANIFEST_KEY` | `manifest_key` | `manifest.enc` |
+| Service URL | `Y4Y0_CLOUD_SERVICE_URL` | `service_url` | `https://y4y0-cloud-service.michael-hoyt.workers.dev` |
 | Snapshot file | `Y4Y0_SNAPSHOT_PATH`, `Y4Y0_CLOUD_SNAPSHOT_PATH` | `snapshot_path` | `~/y4y0-cloud/snapshot.y4y0snap` |
 | Local manifest copy | `Y4Y0_CLOUD_MANIFEST_PATH` | `manifest_path` | `manifest.json` next to the snapshot |
 | Config file | `Y4Y0_CLOUD_CONFIG` | — | `~/y4y0-cloud/config.txt` |
+| Session file | `Y4Y0_CLOUD_SESSION_PATH` | — | `session.txt` next to the config file |
 
-Cloud layout (delta sync; there is no whole-snapshot cloud object):
+An old `config.txt` may still hold R2 keys (`account_id=`, …) from
+before the service existed; they are ignored now, and the file can be
+deleted or kept only for the settings above. The service itself is in
+`~/Dev/y4y0-cloud-service` (Worker + D1; see its README for endpoints,
+schema, and deploy steps).
+
+Cloud layout (delta sync; there is no whole-snapshot cloud object).
+The keys below are what this app sends to the service; the service
+stores them under `users/<username>/…` for the signed-in account (so
+the bucket holds `users/<username>/manifest.enc` and
+`users/<username>/chunks/<sha256-hex>`), and a session token can only
+ever reach its own prefix:
 
 - `chunks/<sha256-hex>` — one encrypted object per distinct 1 MiB disk
   chunk, content-addressed by the chunk's SHA-256 hash.
@@ -187,40 +215,67 @@ Prompts: on macOS a hidden-input dialog (works when launched from
 Finder); sync asks twice so a typo cannot lock the only cloud copy away.
 For scripted CLI use, set `Y4Y0_CLOUD_PASSPHRASE` (or
 `Y4Y0_PASSPHRASE`) — it is read from the environment only, never stored.
+The separate account sign-in prompts for a username in a plain dialog
+and the account password in a hidden one (for scripts,
+`Y4Y0_CLOUD_USERNAME` and `Y4Y0_CLOUD_PASSWORD`, see *Sign in*).
 A forgotten passphrase means the cloud copy is unrecoverable; that is
 the point of client-side encryption.
 
 ## Verification done
 
-- `cargo test` (32 tests): PBKDF2 against the RFC 7914 vector; SigV4
-  against the AWS documentation example signature; SHA-256 known vectors;
-  snapshot parsing and chunk hashing/reading at chunk boundaries (short
-  final chunk, empty disk, bad magic, truncation); manifest JSON
-  roundtrips (settings with braces/quotes/whitespace, corrupt manifests)
-  and content-addressed chunk keys; delta two-sync against an in-memory
-  store (second sync uploads only the changed chunk object plus the
-  manifest, no `snapshot.enc` ever written), unchanged re-sync,
-  duplicate chunks, passphrase change, tampered chunk, and
-  wrong-passphrase restore preserving the local file; UTC date math.
-- End-to-end delta roundtrip of the release binary against a local mock
-  S3 endpoint: first sync uploaded 3 chunk objects + `manifest.enc`;
-  after changing 3 bytes in one chunk, the second sync uploaded only
-  that chunk object + manifest (1,049,421 bytes of a 2,109,497-byte
-  disk); restore after deleting the local snapshot and manifest
-  reproduced the snapshot byte-identically (matching SHA-256);
-  wrong-passphrase restore failed without touching the local file.
-- Stripped release binary: 894,992 bytes, under 1 MiB (see build notes
+- `cargo test` (34 tests): PBKDF2 against the RFC 7914 vector; SHA-256
+  known vectors; snapshot parsing and chunk hashing/reading at chunk
+  boundaries (short final chunk, empty disk, bad magic, truncation);
+  manifest JSON roundtrips (settings with braces/quotes/whitespace,
+  corrupt manifests) and content-addressed chunk keys; delta two-sync
+  against an in-memory store (second sync uploads only the changed chunk
+  object plus the manifest, no `snapshot.enc` ever written), unchanged
+  re-sync, duplicate chunks, passphrase change, tampered chunk, and
+  wrong-passphrase restore preserving the local file; UTC date math;
+  service-URL normalization; session-file save/load/clear including the
+  mode-0600 check on Unix; hand-rolled JSON escape/parse; and the
+  service client against a loopback mock of the service API over real
+  HTTP (register, login, wrong password 401, duplicate register 409,
+  logout, first-sign-in auto-registration, stored-session reuse,
+  bogus-token 401) with delta sync and restore through that mock. The
+  old SigV4 tests are gone with request signing itself.
+- Service suite in `~/Dev/y4y0-cloud-service` (`node --test`, 13 tests
+  against in-memory D1/R2 fakes): PBKDF2 verify including the chained
+  passes above the deployed 100,000-per-call cap; register, login
+  (wrong password and unknown user both 401), logout revocation,
+  expired sessions; 401 without a token; ciphertext roundtrip under
+  `users/<username>/`; cross-user isolation (the other user's reads
+  404 and writes stay in their own prefix); key allowlist; 4 MiB cap.
+- End-to-end with the release binary against the deployed service and
+  the real `y4y0-cloud` bucket (throwaway accounts, cleaned up
+  afterwards with the bucket prefix and D1 rows verified deleted):
+  `--check` reported not-signed-in (exit 1); `--login` created the
+  account and stored a mode-0600 session; `--check` then reported
+  signed-in (exit 0); first sync uploaded 3 chunks + manifest
+  (2.0 MiB of a 2,109,497-byte disk); after changing 3 bytes in one
+  chunk, the second sync uploaded only that chunk + manifest
+  ("2 of 3 chunks unchanged (1 uploaded)"); restore after deleting the
+  local snapshot and manifest reproduced the snapshot byte-identically
+  (matching SHA-256); wrong-passphrase restore failed without placing
+  a file; a second account's restore got a manifest 404 (prefix
+  isolation); `--logout` removed the local session. A local
+  `wrangler dev` smoke test (health/register/login/put/get/isolation)
+  also passed — and live testing is what surfaced two bugs already
+  fixed here: the deployed runtime caps PBKDF2 at 100,000 iterations
+  per call (the service now chains passes to reach 600,000), and ureq
+  needs the `native-tls` connector passed explicitly for HTTPS.
+- Stripped release binary: 914,384 bytes, under 1 MiB (see build notes
   above; check with `stat -f%z target/release/y4y0-cloud` on macOS).
 
 ## Still open
 
-- **Live R2 token**: the private `y4y0-cloud` bucket exists (created via
-  wrangler), but creating its API token through the Cloudflare API failed
-  with `9109: Unauthorized to access requested resource` — the wrangler
-  OAuth login lacks token-creation permission. Create an Object Read &
-  Write token for the bucket in the dashboard, put its credentials in
-  `~/y4y0-cloud/config.txt` (chmod 600), then run `--check` and a
-  synthetic-snapshot `--sync`/`--restore` to prove the live roundtrip.
+- **Service accounts (v1 limits)**: the service is deployed and the
+  live roundtrip above passed, so no R2 API token is needed any more
+  (the old blocker — the wrangler OAuth login cannot create bucket
+  tokens — is moot: the Worker reaches the bucket by binding). Still
+  open on the service side: no password reset or account recovery,
+  and no in-Worker rate limiting on `/auth/*` (see the service
+  README's *Known limits*).
 - **Page companion**: export/import of the raw `.y4y0snap` format above
   in the y4y0 page (separate piece, not in this repo). The page must
   produce the raw disk image, not the current gzip Export, or delta

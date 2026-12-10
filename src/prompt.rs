@@ -1,13 +1,21 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 Michael Hoyt
 
-//! Passphrase entry and user-visible error reporting.
+//! Account sign-in, passphrase entry, and user-visible error reporting.
 //!
-//! The passphrase comes from `Y4Y0_CLOUD_PASSPHRASE` / `Y4Y0_PASSPHRASE`
-//! when set (handy for scripted CLI use), otherwise from a hidden-input
-//! dialog (`osascript` on macOS, so a tray launch from Finder still works,
-//! or `/dev/tty` elsewhere). It is never written to disk and never logged.
-//! Sync asks twice so a typo cannot lock the only cloud copy away.
+//! The sync passphrase comes from `Y4Y0_CLOUD_PASSPHRASE` /
+//! `Y4Y0_PASSPHRASE` when set (handy for scripted CLI use), otherwise
+//! from a hidden-input dialog (`osascript` on macOS, so a tray launch
+//! from Finder still works, or `/dev/tty` elsewhere). It is never
+//! written to disk and never logged; sync asks twice so a typo cannot
+//! lock the only cloud copy away.
+//!
+//! The separate ACCOUNT password (service sign-in) comes from
+//! `Y4Y0_CLOUD_USERNAME` + `Y4Y0_CLOUD_PASSWORD` when both are set,
+//! otherwise from a username dialog plus a hidden password dialog.
+//! The account password is sent to the service at sign-in and is
+//! never written to disk (only the returned session token is stored,
+//! by `config::save_session`).
 
 #[cfg(not(target_os = "macos"))]
 use std::io::{BufRead, Write};
@@ -33,11 +41,13 @@ fn escape_applescript(s: &str) -> String {
         .replace('\r', " ")
 }
 
-/// Show a hidden-input dialog via osascript and return the typed text.
+/// Show an input dialog via osascript and return the typed text
+/// (`hidden` masks the answer, for passwords and passphrases).
 #[cfg(target_os = "macos")]
-fn dialog_passphrase(prompt_text: &str) -> Res<String> {
+fn dialog_text(prompt_text: &str, hidden: bool) -> Res<String> {
+    let hidden_part = if hidden { "with hidden answer " } else { "" };
     let script = format!(
-        "display dialog \"{}\" with hidden answer default answer \"\" \
+        "display dialog \"{}\" {hidden_part}default answer \"\" \
          buttons {{\"Cancel\", \"OK\"}} default button \"OK\"",
         escape_applescript(prompt_text)
     );
@@ -45,13 +55,13 @@ fn dialog_passphrase(prompt_text: &str) -> Res<String> {
         .arg("-e")
         .arg(&script)
         .output()
-        .map_err(|e| format!("cannot launch the passphrase dialog: {e}"))?;
+        .map_err(|e| format!("cannot launch the input dialog: {e}"))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
         if err.contains("User canceled") || err.contains("user canceled") {
             return Err("cancelled".into());
         }
-        return Err(format!("passphrase dialog failed: {err}"));
+        return Err(format!("input dialog failed: {err}"));
     }
     let text = String::from_utf8_lossy(&out.stdout);
     let raw = text
@@ -65,25 +75,31 @@ fn dialog_passphrase(prompt_text: &str) -> Res<String> {
     Ok(raw)
 }
 
-/// Read/passphrase prompt for non-macOS: `/dev/tty`, line based.
+/// Read an input line for non-macOS: `/dev/tty`, line based. The
+/// terminal still echoes a "hidden" answer here (no termios games);
+/// the macOS dialog is the masked one.
 #[cfg(not(target_os = "macos"))]
-fn dialog_passphrase(prompt_text: &str) -> Res<String> {
+fn dialog_text(prompt_text: &str, _hidden: bool) -> Res<String> {
     let tty = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open("/dev/tty")
-        .map_err(|e| format!("cannot open /dev/tty for the passphrase prompt: {e}"))?;
+        .map_err(|e| format!("cannot open /dev/tty for the prompt: {e}"))?;
     let mut writer = tty
         .try_clone()
-        .map_err(|e| format!("cannot open /dev/tty for the passphrase prompt: {e}"))?;
+        .map_err(|e| format!("cannot open /dev/tty for the prompt: {e}"))?;
     write!(writer, "{prompt_text} ").map_err(|e| format!("cannot prompt: {e}"))?;
     let _ = writer.flush();
     let mut reader = std::io::BufReader::new(tty);
     let mut line = String::new();
     reader
         .read_line(&mut line)
-        .map_err(|e| format!("cannot read the passphrase: {e}"))?;
+        .map_err(|e| format!("cannot read the input: {e}"))?;
     Ok(line.trim_end_matches(['\r', '\n']).to_string())
+}
+
+fn dialog_passphrase(prompt_text: &str) -> Res<String> {
+    dialog_text(prompt_text, true)
 }
 
 /// Get the snapshot passphrase. With `confirm` (sync/encryption), the user
@@ -104,6 +120,38 @@ pub fn get_passphrase(confirm: bool) -> Res<String> {
         }
     }
     Ok(first)
+}
+
+fn env_account_credentials() -> Option<(String, String)> {
+    let username = std::env::var("Y4Y0_CLOUD_USERNAME").ok()?;
+    let username = username.trim().to_string();
+    let password = std::env::var("Y4Y0_CLOUD_PASSWORD").ok()?;
+    if username.is_empty() || password.is_empty() {
+        return None;
+    }
+    Some((username, password))
+}
+
+/// Get the account username + password for service sign-in. Both come
+/// from the environment when set (scripted CLI use), otherwise the
+/// username is asked in a plain dialog and the password in a hidden
+/// one. This is the ACCOUNT password, not the sync passphrase: it
+/// authenticates to the service and is never stored locally.
+pub fn get_account_credentials() -> Res<(String, String)> {
+    if let Some(creds) = env_account_credentials() {
+        return Ok(creds);
+    }
+    let username = dialog_text("Enter your y4y0 Cloud username:", false)?
+        .trim()
+        .to_string();
+    if username.is_empty() {
+        return Err("empty username".into());
+    }
+    let password = dialog_passphrase("Enter your y4y0 Cloud account password:")?;
+    if password.is_empty() {
+        return Err("empty account password".into());
+    }
+    Ok((username, password))
 }
 
 /// Show an error to the user: native alert dialog on macOS, stderr elsewhere.

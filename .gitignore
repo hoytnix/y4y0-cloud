@@ -5,6 +5,7 @@
 .DS_Store
 # Local state that must never be committed (secrets, snapshots, sync state).
 config.txt
+session.txt
 state.txt
 manifest.json
 manifest.json.tmp

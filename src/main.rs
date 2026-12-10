@@ -3,20 +3,24 @@
 
 //! y4y0 Cloud: a plain Rust system-tray app (no Tauri, no webview) that
 //! manually syncs the y4y0 snapshot file — data disk image plus page
-//! settings JSON — to a private Cloudflare R2 bucket, encrypted with a
-//! passphrase. Sync is manual only: "Sync to cloud" uploads, "Restore from
-//! cloud" downloads. There is no background or automatic sync.
+//! settings JSON — through the y4y0 Cloud service, encrypted with a
+//! passphrase. The service (username/password accounts, Worker + D1 in
+//! `~/Dev/y4y0-cloud-service`) mediates access to the shared private R2
+//! bucket server-side; this app never holds R2 credentials and only
+//! ever sends ciphertext. Sync is manual only: "Sync to cloud" uploads,
+//! "Restore from cloud" downloads. There is no background sync.
 //!
-//! Run with no arguments for the tray icon. The `--sync`, `--restore`, and
-//! `--check` flags run the same operations from a terminal (useful for
-//! setup checks and scripts); they change nothing about the tray behavior.
+//! Run with no arguments for the tray icon. The `--sync`, `--restore`,
+//! `--login`, `--logout`, and `--check` flags run the same operations
+//! from a terminal (useful for setup checks and scripts); they change
+//! nothing about the tray behavior.
 
 mod config;
 mod crypto;
 mod delta;
 mod manifest;
 mod prompt;
-mod r2;
+mod service;
 mod snapshot;
 mod util;
 
@@ -25,36 +29,44 @@ use std::sync::mpsc;
 #[cfg(not(target_os = "macos"))]
 use std::time::Duration;
 
-use config::{load_state, save_state, status_text, Config};
+use config::{clear_session, load_session, load_state, save_state, status_text, Config};
 use delta::{restore_snapshot, sync_snapshot, RestoreReport, SyncReport};
-use r2::R2Store;
+use service::{ensure_session, ServiceStore};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIconBuilder, TrayIconEvent};
 use util::{human_bytes, now_unix, Res};
 
 const VERSION: &str = "0.1.0";
 const USAGE: &str = "\
-y4y0-cloud — manual tray sync of the y4y0 snapshot to private R2 storage
+y4y0-cloud — manual tray sync of the y4y0 snapshot via the y4y0 Cloud service
 
 USAGE:
-  y4y0-cloud            Run in the system tray (menu: Sync / Restore / Quit)
+  y4y0-cloud            Run in the system tray (menu: Sync / Restore / Sign out / Quit)
   y4y0-cloud --sync     Upload only the disk chunks that changed (delta sync)
   y4y0-cloud --restore  Download the manifest and chunks, reassemble the snapshot
-  y4y0-cloud --check    Show resolved R2/snapshot settings (secrets hidden)
+  y4y0-cloud --login    Sign in to the service and store the session token
+  y4y0-cloud --logout   Revoke the stored session and sign out locally
+  y4y0-cloud --check    Show service sign-in state and snapshot settings (secrets hidden)
   y4y0-cloud --version  Print the version
   y4y0-cloud --help     Show this help
 
 CONFIGURATION:
-  Environment variables R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY
-  (see README for the full list), or ~/y4y0-cloud/config.txt. The snapshot
-  defaults to ~/y4y0-cloud/snapshot.y4y0snap. The encryption passphrase is
-  prompted for, or read from Y4Y0_CLOUD_PASSPHRASE when set.
+  Sign in with a y4y0 Cloud account username and password (the first
+  sign-in with an unused username creates the account). The session token
+  is stored in session.txt next to config.txt (chmod 600). The service URL
+  comes from Y4Y0_CLOUD_SERVICE_URL or service_url= in the config file,
+  with a built-in default (see README). The snapshot defaults to
+  ~/y4y0-cloud/snapshot.y4y0snap. The separate sync passphrase (snapshot
+  encryption) is prompted for, or read from Y4Y0_CLOUD_PASSPHRASE when set;
+  account credentials for scripts come from Y4Y0_CLOUD_USERNAME and
+  Y4Y0_CLOUD_PASSWORD.
 ";
 
 #[derive(Clone, Copy, PartialEq)]
 enum Op {
     Sync,
     Restore,
+    SignOut,
 }
 
 impl Op {
@@ -62,18 +74,27 @@ impl Op {
         match self {
             Op::Sync => "sync",
             Op::Restore => "restore",
+            Op::SignOut => "signout",
         }
     }
     fn busy_status(self) -> &'static str {
         match self {
             Op::Sync => "Syncing to cloud…",
             Op::Restore => "Restoring from cloud…",
+            Op::SignOut => "Signing out…",
         }
     }
-    fn success_message(self, result: &OpResult, bucket: &str) -> String {
+    fn success_message(self, result: &OpResult, who: &str) -> String {
         match result {
-            OpResult::Sync(report) => report.message(bucket),
-            OpResult::Restore(report) => report.message(bucket),
+            OpResult::Sync(report) => report.message(who),
+            OpResult::Restore(report) => report.message(who),
+            OpResult::SignedOut(username) => {
+                if username.is_empty() {
+                    "Signed out of the y4y0 Cloud service.".to_string()
+                } else {
+                    format!("Signed out of the y4y0 Cloud service ({username}).")
+                }
+            }
         }
     }
 }
@@ -81,23 +102,77 @@ impl Op {
 enum OpResult {
     Sync(SyncReport),
     Restore(RestoreReport),
+    /// The account that was signed out (empty when none was stored).
+    SignedOut(String),
 }
 
-/// One full manual operation: resolve config, prompt, transfer.
+/// The signed-in username for display (empty when not signed in).
+fn signed_in_username(cfg: &Config) -> String {
+    match load_session(&cfg.session_path) {
+        Some(s) if s.service_url == cfg.service_url => s.username,
+        _ => String::new(),
+    }
+}
+
+/// Tray status line: last-sync text plus the signed-in account.
+fn status_with_account(cfg: &Config) -> String {
+    let username = signed_in_username(cfg);
+    let who = if username.is_empty() {
+        "not signed in"
+    } else {
+        username.as_str()
+    };
+    format!(
+        "{} — {who}",
+        status_text(load_state(&cfg.state_path).as_ref())
+    )
+}
+
+/// Sign out: revoke the stored token on the service (best effort)
+/// and delete the local session either way, so the next operation
+/// prompts for sign-in again.
+fn run_sign_out(cfg: &Config) -> Res<OpResult> {
+    let username = signed_in_username(cfg);
+    if !username.is_empty() {
+        if let Some(stored) = load_session(&cfg.session_path) {
+            if let Err(e) = service::logout(&cfg.service_url, &stored.token) {
+                eprintln!("y4y0-cloud: warning: could not revoke the session on the service ({e}); it expires on its own");
+            }
+        }
+    }
+    clear_session(&cfg.session_path);
+    Ok(OpResult::SignedOut(username))
+}
+
+/// One full manual operation: sign in if needed, prompt, transfer.
 /// Runs on a worker thread in tray mode (blocking I/O, no async runtime).
 fn run_op(op: Op, cfg: &Config) -> Res<OpResult> {
     if !cfg.is_configured() {
         return Err(cfg.missing_message());
     }
+    if op == Op::SignOut {
+        return run_sign_out(cfg);
+    }
+    // Account sign-in first, so a failed login never asks for the
+    // sync passphrase. A stored session is reused without prompting.
+    let session = ensure_session(cfg)?;
     let passphrase = prompt::get_passphrase(op == Op::Sync)?;
-    let store = R2Store::new(cfg);
-    match op {
-        Op::Sync => Ok(OpResult::Sync(sync_snapshot(&store, cfg, &passphrase)?)),
-        Op::Restore => Ok(OpResult::Restore(restore_snapshot(
-            &store,
-            cfg,
-            &passphrase,
-        )?)),
+    let store = ServiceStore::new(&cfg.service_url, &session.token);
+    let result = match op {
+        Op::Sync => sync_snapshot(&store, cfg, &passphrase).map(OpResult::Sync),
+        Op::Restore => restore_snapshot(&store, cfg, &passphrase).map(OpResult::Restore),
+        Op::SignOut => unreachable!("sign-out handled above"),
+    };
+    match result {
+        Err(e) if e.contains("HTTP 401") => {
+            // Expired or revoked token: drop it so the next attempt
+            // prompts for sign-in instead of failing the same way.
+            clear_session(&cfg.session_path);
+            Err(format!(
+                "{e} (your sign-in session is no longer valid; sign in again and retry)"
+            ))
+        }
+        other => other,
     }
 }
 
@@ -105,10 +180,58 @@ fn cli_op(op: Op) -> i32 {
     let cfg = Config::resolve();
     match run_op(op, &cfg) {
         Ok(result) => {
-            save_state(&cfg.state_path, now_unix(), op.state_action());
-            println!("{}", op.success_message(&result, &cfg.bucket));
+            if op != Op::SignOut {
+                save_state(&cfg.state_path, now_unix(), op.state_action());
+            }
+            let username = signed_in_username(&cfg);
+            let who = if username.is_empty() {
+                cfg.service_url.clone()
+            } else {
+                username
+            };
+            println!("{}", op.success_message(&result, &who));
             0
         }
+        Err(e) => {
+            eprintln!("y4y0-cloud: {e}");
+            1
+        }
+    }
+}
+
+fn cli_login() -> i32 {
+    let cfg = Config::resolve();
+    if !cfg.is_configured() {
+        eprintln!("y4y0-cloud: {}", cfg.missing_message());
+        return 1;
+    }
+    match ensure_session(&cfg) {
+        Ok(session) => {
+            println!(
+                "Signed in to the y4y0 Cloud service as {}.",
+                session.username
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("y4y0-cloud: {e}");
+            1
+        }
+    }
+}
+
+fn cli_logout() -> i32 {
+    let cfg = Config::resolve();
+    match run_sign_out(&cfg) {
+        Ok(OpResult::SignedOut(username)) => {
+            if username.is_empty() {
+                println!("Signed out (was not signed in).");
+            } else {
+                println!("Signed out of the y4y0 Cloud service ({username}).");
+            }
+            0
+        }
+        Ok(_) => 0,
         Err(e) => {
             eprintln!("y4y0-cloud: {e}");
             1
@@ -144,26 +267,56 @@ fn cli_check() -> i32 {
         },
         Err(_) => "missing (first sync uploads every chunk)".to_string(),
     };
-    println!("  bucket:        {}", cfg.bucket);
-    println!("  manifest key:  {}", cfg.manifest_key);
     println!(
         "  local manifest: {} ({})",
         cfg.manifest_path.display(),
         local_manifest_status
     );
-    println!("  region:        {}", cfg.region);
-    println!("  endpoint:      {}", cfg.endpoint_base);
+    println!("  service URL:   {}", cfg.service_url);
     println!(
-        "  account id:    {}",
-        if cfg.account_id.is_empty() { "<missing>" } else { &cfg.account_id }
+        "  session file:  {} ({})",
+        cfg.session_path.display(),
+        if cfg.session_path.exists() { "exists" } else { "missing" }
     );
+    let signed_in = match load_session(&cfg.session_path) {
+        Some(s) if s.service_url == cfg.service_url => {
+            println!("  signed in as:  {}", s.username);
+            println!("  token:         <set>");
+            let expired_note = if s.expires_at <= now_unix() {
+                " (EXPIRED — sign in again)"
+            } else {
+                ""
+            };
+            println!(
+                "  session until: {}{}",
+                crate::util::fmt_status_time(s.expires_at),
+                expired_note
+            );
+            s.expires_at > now_unix()
+        }
+        Some(s) => {
+            println!(
+                "  signed in as:  {} (stored for a different service URL; sign in again for this one)",
+                s.username
+            );
+            println!("  token:         <set>");
+            false
+        }
+        None => {
+            println!("  signed in as:  <not signed in>");
+            println!("  token:         <missing>");
+            false
+        }
+    };
     println!(
-        "  access key:    {}",
-        if cfg.access_key_id.is_empty() { "<missing>" } else { "<set>" }
-    );
-    println!(
-        "  secret key:    {}",
-        if cfg.secret_access_key.is_empty() { "<missing>" } else { "<set>" }
+        "  account:       {}",
+        if std::env::var_os("Y4Y0_CLOUD_USERNAME").is_some()
+            && std::env::var_os("Y4Y0_CLOUD_PASSWORD").is_some()
+        {
+            "<set via environment>"
+        } else {
+            "<prompted at sign-in>"
+        }
     );
     println!(
         "  passphrase:    {}",
@@ -175,12 +328,24 @@ fn cli_check() -> i32 {
             "<prompted at sync time>"
         }
     );
-    if cfg.is_configured() {
-        println!("  status:        R2 configured");
+    if signed_in {
+        println!("  status:        signed in to the y4y0 Cloud service");
         0
-    } else {
-        println!("  status:        R2 NOT configured (missing: {})", cfg.missing().join(", "));
+    } else if !cfg.is_configured() {
+        println!(
+            "  status:        NOT configured (missing: {})",
+            cfg.missing().join(", ")
+        );
         eprintln!("\n{}", cfg.missing_message());
+        1
+    } else {
+        println!("  status:        not signed in");
+        eprintln!(
+            "\nNot signed in. Run `y4y0-cloud --login` (or use Sync/Restore in the tray) \
+             and enter your account username and password; the first sign-in with an \
+             unused username creates the account. The sync passphrase is separate and \
+             is only asked for at sync/restore time."
+        );
         1
     }
 }
@@ -225,7 +390,9 @@ struct OpOutcome {
     op: Op,
     result: Res<OpResult>,
     state_path: PathBuf,
-    bucket: String,
+    /// Signed-in username after the operation (empty when signed out).
+    account: String,
+    service_url: String,
 }
 
 /// Run the tray app until Quit. On macOS this finishes launching the
@@ -241,7 +408,7 @@ fn tray_main() -> i32 {
     let cfg = Config::resolve();
     let status_item = MenuItem::builder()
         .id(MenuId::new("status"))
-        .text(status_text(load_state(&cfg.state_path).as_ref()))
+        .text(status_with_account(&cfg))
         .enabled(false)
         .build();
     let sync_item = MenuItem::builder()
@@ -254,6 +421,11 @@ fn tray_main() -> i32 {
         .text("Restore from cloud")
         .enabled(true)
         .build();
+    let signout_item = MenuItem::builder()
+        .id(MenuId::new("signout"))
+        .text("Sign out")
+        .enabled(true)
+        .build();
     let quit_item = MenuItem::builder()
         .id(MenuId::new("quit"))
         .text("Quit y4y0 Cloud")
@@ -262,7 +434,7 @@ fn tray_main() -> i32 {
 
     let menu = Menu::new();
     let sep = PredefinedMenuItem::separator();
-    for item in [&status_item, &sync_item, &restore_item] {
+    for item in [&status_item, &sync_item, &restore_item, &signout_item] {
         if let Err(e) = menu.append(item) {
             eprintln!("y4y0-cloud: cannot build the tray menu: {e}");
             return 1;
@@ -310,7 +482,7 @@ fn tray_main() -> i32 {
         let _ = _tray.set_tooltip(Some("y4y0 Cloud"));
         crate::platform::log_tray_geometry(&_tray);
     }
-    eprintln!("y4y0-cloud: tray icon ready (right-click or click for Sync / Restore / Quit)");
+    eprintln!("y4y0-cloud: tray icon ready (right-click or click for Sync / Restore / Sign out / Quit)");
 
     let (tx, rx) = mpsc::channel::<OpOutcome>();
     let mut busy = false;
@@ -339,16 +511,19 @@ fn tray_main() -> i32 {
             eprintln!("y4y0-cloud: menu event {}", event.id().0);
             match event.id().0.as_str() {
                 "quit" => return 0,
-                "sync" | "restore" => {
-                    let op = if event.id().0 == "sync" { Op::Sync } else { Op::Restore };
+                "sync" | "restore" | "signout" => {
+                    let op = match event.id().0.as_str() {
+                        "sync" => Op::Sync,
+                        "signout" => Op::SignOut,
+                        _ => Op::Restore,
+                    };
                     if busy {
                         status_item.set_text("Sync already in progress…");
                         continue;
                     }
                     let cfg_now = Config::resolve();
                     if !cfg_now.is_configured() {
-                        status_item
-                            .set_text(status_text(load_state(&cfg_now.state_path).as_ref()));
+                        status_item.set_text(status_with_account(&cfg_now));
                         prompt::show_error("y4y0 Cloud", &cfg_now.missing_message());
                         eprintln!("y4y0-cloud: {}", cfg_now.missing_message());
                         continue;
@@ -358,13 +533,15 @@ fn tray_main() -> i32 {
                     let tx = tx.clone();
                     let state_path = cfg_now.state_path.clone();
                     std::thread::spawn(move || {
-                        let bucket = cfg_now.bucket.clone();
                         let result = run_op(op, &cfg_now);
+                        let account = signed_in_username(&cfg_now);
+                        let service_url = cfg_now.service_url.clone();
                         let _ = tx.send(OpOutcome {
                             op,
                             result,
                             state_path,
-                            bucket,
+                            account,
+                            service_url,
                         });
                     });
                 }
@@ -375,20 +552,31 @@ fn tray_main() -> i32 {
         // Worker completions.
         while let Ok(outcome) = rx.try_recv() {
             busy = false;
+            let account_label = if outcome.account.is_empty() {
+                "not signed in".to_string()
+            } else {
+                outcome.account.clone()
+            };
+            let outcome_status = format!(
+                "{} — {account_label}",
+                status_text(load_state(&outcome.state_path).as_ref())
+            );
             match outcome.result {
                 Ok(result) => {
-                    save_state(&outcome.state_path, now_unix(), outcome.op.state_action());
-                    status_item.set_text(status_text(
-                        load_state(&outcome.state_path).as_ref(),
-                    ));
-                    let msg = outcome
-                        .op
-                        .success_message(&result, &outcome.bucket.clone());
+                    if outcome.op != Op::SignOut {
+                        save_state(&outcome.state_path, now_unix(), outcome.op.state_action());
+                    }
+                    status_item.set_text(&outcome_status);
+                    let who = if outcome.account.is_empty() {
+                        outcome.service_url.clone()
+                    } else {
+                        outcome.account.clone()
+                    };
+                    let msg = outcome.op.success_message(&result, &who);
                     prompt::show_success(&msg);
                 }
                 Err(e) => {
-                    status_item
-                        .set_text(status_text(load_state(&outcome.state_path).as_ref()));
+                    status_item.set_text(&outcome_status);
                     prompt::show_error("y4y0 Cloud", &e);
                 }
             }
@@ -479,6 +667,8 @@ fn main() {
         [] => tray_main(),
         [a] if a == "--sync" => cli_op(Op::Sync),
         [a] if a == "--restore" => cli_op(Op::Restore),
+        [a] if a == "--login" => cli_login(),
+        [a] if a == "--logout" => cli_logout(),
         [a] if a == "--check" => cli_check(),
         [a] if a == "--help" || a == "-h" => {
             print!("{USAGE}");

@@ -1,66 +1,55 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 Michael Hoyt
 
-//! Configuration resolution for R2 credentials, bucket, and snapshot path.
+//! Configuration resolution for the y4y0 Cloud service URL, snapshot
+//! path, and sign-in session file.
 //!
 //! Priority: environment variables, then the local config file, then
-//! defaults. Credentials are never hardcoded and never logged. The config
-//! file (`~/y4y0-cloud/config.txt` by default) holds `key=value` lines and
-//! must be kept private (`chmod 600`); environment variables are preferred
-//! for the secret key on shared setups.
+//! defaults. No storage credentials live here any more: the app signs
+//! in to the service with a username and account password and stores
+//! only the returned session token, in `session.txt` next to the
+//! config file (mode 0600, see [`save_session`]). Legacy R2 keys in an
+//! old config file (`account_id`, `access_key_id`, ...) are ignored.
+//! The sync passphrase is likewise never stored (see `prompt.rs`).
 //!
 //! Environment variables (first non-empty wins):
-//!   account:  R2_ACCOUNT_ID, CLOUDFLARE_ACCOUNT_ID, Y4Y0_R2_ACCOUNT_ID
-//!   access:   R2_ACCESS_KEY_ID, Y4Y0_R2_ACCESS_KEY_ID
-//!   secret:   R2_SECRET_ACCESS_KEY, Y4Y0_R2_SECRET_ACCESS_KEY
-//!   bucket:   R2_BUCKET, Y4Y0_CLOUD_BUCKET        (default "y4y0-cloud")
-//!   endpoint: R2_ENDPOINT, Y4Y0_R2_ENDPOINT       (default https://<account>.r2.cloudflarestorage.com)
-//!   region:   R2_REGION                           (default "auto", as R2 expects)
-//!   snapshot: Y4Y0_SNAPSHOT_PATH, Y4Y0_CLOUD_SNAPSHOT_PATH
-//!   manifest: Y4Y0_CLOUD_MANIFEST_PATH (local copy; default manifest.json
-//!             next to the snapshot), Y4Y0_CLOUD_MANIFEST_KEY (cloud key,
-//!             default "manifest.enc")
-//!   object:   Y4Y0_CLOUD_OBJECT_KEY               (legacy, unused: delta
-//!             sync replaced the single snapshot.enc object)
-//!   config:   Y4Y0_CLOUD_CONFIG                   (default ~/y4y0-cloud/config.txt)
+//!   service:  Y4Y0_CLOUD_SERVICE_URL        (config key: service_url)
+//!   snapshot: Y4Y0_SNAPSHOT_PATH, Y4Y0_CLOUD_SNAPSHOT_PATH (snapshot_path)
+//!   manifest: Y4Y0_CLOUD_MANIFEST_PATH      (local copy; manifest_path)
+//!   config:   Y4Y0_CLOUD_CONFIG             (default ~/y4y0-cloud/config.txt)
+//!   session:  Y4Y0_CLOUD_SESSION_PATH       (default session.txt next
+//!             to the config file)
 //!
-//! Config file keys mirror the bare names: account_id, access_key_id,
-//! secret_access_key, bucket, endpoint, region, object_key, snapshot_path,
-//! manifest_key, manifest_path. A relative snapshot_path or manifest_path
-//! in the config file is relative to the config file's folder.
+//! Config file keys mirror those names: service_url, snapshot_path,
+//! manifest_path. A relative snapshot_path or manifest_path in the
+//! config file is relative to the config file's folder.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use crate::util::{expand_tilde, home_dir};
+use crate::util::{expand_tilde, home_dir, Res};
 
-pub const DEFAULT_BUCKET: &str = "y4y0-cloud";
-pub const DEFAULT_OBJECT_KEY: &str = "snapshot.enc";
-pub const DEFAULT_MANIFEST_KEY: &str = crate::manifest::MANIFEST_KEY;
+/// The deployed y4y0 Cloud service. Override with
+/// `Y4Y0_CLOUD_SERVICE_URL` or `service_url=` in the config file
+/// (for example `http://127.0.0.1:8787` against local `wrangler dev`).
+pub const DEFAULT_SERVICE_URL: &str = "https://y4y0-cloud-service.michael-hoyt.workers.dev";
 pub const SNAPSHOT_FILENAME: &str = "snapshot.y4y0snap";
 pub const MANIFEST_FILENAME: &str = "manifest.json";
 pub const CONFIG_FILENAME: &str = "config.txt";
+pub const SESSION_FILENAME: &str = "session.txt";
 pub const STATE_FILENAME: &str = "state.txt";
 
 #[derive(Clone)]
 pub struct Config {
-    pub account_id: String,
-    pub access_key_id: String,
-    pub secret_access_key: String,
-    pub bucket: String,
-    pub region: String,
-    /// Base URL without trailing slash, e.g. https://<account>.r2.cloudflarestorage.com
-    pub endpoint_base: String,
-    /// Legacy single-object key, kept only so old config files still parse.
-    #[allow(dead_code)]
-    pub object_key: String,
-    /// Cloud key of the delta-sync manifest (default "manifest.enc").
-    pub manifest_key: String,
+    /// Base URL of the y4y0 Cloud service, no trailing slash.
+    pub service_url: String,
     pub snapshot_path: PathBuf,
     /// Local plaintext copy of the last synced/restored manifest JSON.
     pub manifest_path: PathBuf,
     pub config_path: PathBuf,
     pub state_path: PathBuf,
+    /// Stored sign-in session (username + token); never commit this file.
+    pub session_path: PathBuf,
 }
 
 fn first_env(names: &[&str]) -> Option<String> {
@@ -113,16 +102,15 @@ fn pick(env_names: &[&str], file: &HashMap<String, String>, file_key: &str) -> S
     }
 }
 
-fn normalize_endpoint(raw: &str, account_id: &str) -> String {
+/// Trim whitespace and any trailing `/`, and add a scheme when the
+/// value has none (`https://` generally, `http://` for localhost).
+/// Empty stays empty, so `resolve` can fall back to the default.
+pub fn normalize_service_url(raw: &str) -> String {
     let raw = raw.trim().trim_end_matches('/');
-    if raw.is_empty() {
-        if account_id.is_empty() {
-            String::new()
-        } else {
-            format!("https://{account_id}.r2.cloudflarestorage.com")
-        }
-    } else if raw.starts_with("http://") || raw.starts_with("https://") {
+    if raw.is_empty() || raw.starts_with("http://") || raw.starts_with("https://") {
         raw.to_string()
+    } else if raw.starts_with("localhost") || raw.starts_with("127.0.0.1") {
+        format!("http://{raw}")
     } else {
         format!("https://{raw}")
     }
@@ -135,6 +123,13 @@ fn default_dir() -> PathBuf {
     }
 }
 
+fn sibling_in_config_dir(config_path: &Path, filename: &str) -> PathBuf {
+    match config_path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.join(filename),
+        _ => default_dir().join(filename),
+    }
+}
+
 impl Config {
     pub fn resolve() -> Config {
         let config_path = match first_env(&["Y4Y0_CLOUD_CONFIG"]) {
@@ -143,39 +138,10 @@ impl Config {
         };
         let file = parse_config_file(&config_path);
 
-        let account_id = pick(
-            &["R2_ACCOUNT_ID", "CLOUDFLARE_ACCOUNT_ID", "Y4Y0_R2_ACCOUNT_ID"],
-            &file,
-            "account_id",
-        );
-        let access_key_id = pick(
-            &["R2_ACCESS_KEY_ID", "Y4Y0_R2_ACCESS_KEY_ID"],
-            &file,
-            "access_key_id",
-        );
-        let secret_access_key = pick(
-            &["R2_SECRET_ACCESS_KEY", "Y4Y0_R2_SECRET_ACCESS_KEY"],
-            &file,
-            "secret_access_key",
-        );
-        let mut bucket = pick(&["R2_BUCKET", "Y4Y0_CLOUD_BUCKET"], &file, "bucket");
-        if bucket.is_empty() {
-            bucket = DEFAULT_BUCKET.to_string();
-        }
-        let mut region = pick(&["R2_REGION"], &file, "region");
-        if region.is_empty() {
-            region = "auto".to_string();
-        }
-        let endpoint_raw = pick(&["R2_ENDPOINT", "Y4Y0_R2_ENDPOINT"], &file, "endpoint");
-        let endpoint_base = normalize_endpoint(&endpoint_raw, &account_id);
-
-        let mut object_key = pick(&["Y4Y0_CLOUD_OBJECT_KEY"], &file, "object_key");
-        if object_key.is_empty() {
-            object_key = DEFAULT_OBJECT_KEY.to_string();
-        }
-        let mut manifest_key = pick(&["Y4Y0_CLOUD_MANIFEST_KEY"], &file, "manifest_key");
-        if manifest_key.is_empty() {
-            manifest_key = DEFAULT_MANIFEST_KEY.to_string();
+        let mut service_url =
+            normalize_service_url(&pick(&["Y4Y0_CLOUD_SERVICE_URL"], &file, "service_url"));
+        if service_url.is_empty() {
+            service_url = DEFAULT_SERVICE_URL.to_string();
         }
 
         let snapshot_path = if let Some(p) =
@@ -220,58 +186,133 @@ impl Config {
             }
         };
 
+        let session_path = match first_env(&["Y4Y0_CLOUD_SESSION_PATH"]) {
+            Some(p) => expand_tilde(&p),
+            None => sibling_in_config_dir(&config_path, SESSION_FILENAME),
+        };
+
         Config {
-            account_id,
-            access_key_id,
-            secret_access_key,
-            bucket,
-            region,
-            endpoint_base,
-            object_key,
-            manifest_key,
+            service_url,
             snapshot_path,
             manifest_path,
             config_path,
             state_path,
+            session_path,
         }
     }
 
-    /// Names of the settings still needed before R2 can be used.
-    /// Empty means fully configured.
+    /// Names of the settings still needed before the service can be
+    /// used. Empty means fully configured (with the built-in default
+    /// service URL this is unreachable, but the check stays honest).
     pub fn missing(&self) -> Vec<&'static str> {
-        let mut missing = Vec::new();
-        if self.account_id.is_empty() && self.endpoint_base.is_empty() {
-            missing.push("R2_ACCOUNT_ID");
+        if self.service_url.is_empty() {
+            vec!["Y4Y0_CLOUD_SERVICE_URL"]
+        } else {
+            Vec::new()
         }
-        if self.access_key_id.is_empty() {
-            missing.push("R2_ACCESS_KEY_ID");
-        }
-        if self.secret_access_key.is_empty() {
-            missing.push("R2_SECRET_ACCESS_KEY");
-        }
-        missing
     }
 
     pub fn is_configured(&self) -> bool {
         self.missing().is_empty()
     }
 
-    /// Exact remediation text shown when R2 is not configured. Contains no secrets.
+    /// Exact remediation text shown when no service URL is configured.
+    /// Contains no secrets.
     pub fn missing_message(&self) -> String {
-        let missing = self.missing().join(", ");
         format!(
-            "R2 is not configured. Missing: {missing}.\n\n\
-             To enable cloud sync:\n\
-             1. In Cloudflare, create a private R2 bucket named \"{}\" with an API token \
-             that has Object Read & Write.\n\
-             2. Either export R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, and R2_SECRET_ACCESS_KEY \
-             in the environment, or put account_id / access_key_id / secret_access_key \
-             lines in {} (keep that file chmod 600).\n\
-             3. Relaunch y4y0 Cloud (or use --check). See the README for details.",
-            self.bucket,
-            self.config_path.display()
+            "No y4y0 Cloud service URL is configured.\n\n\
+             Set service_url=<url> in {} or export Y4Y0_CLOUD_SERVICE_URL=<url> \
+             (built-in default: {}). See the README for details.",
+            self.config_path.display(),
+            DEFAULT_SERVICE_URL
         )
     }
+}
+
+/// A stored sign-in session: who is signed in, to which service, with
+/// which Bearer token, until when (Unix seconds). The account password
+/// is never stored; sign-out deletes this record and revokes the token
+/// on the service.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Session {
+    pub username: String,
+    pub service_url: String,
+    pub token: String,
+    pub expires_at: u64,
+}
+
+pub fn load_session(path: &Path) -> Option<Session> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut username = String::new();
+    let mut service_url = String::new();
+    let mut token = String::new();
+    let mut expires_at: Option<u64> = None;
+    for line in text.lines() {
+        if let Some((k, v)) = line.trim().split_once('=') {
+            match k.trim() {
+                "username" => username = v.trim().to_string(),
+                "service_url" => service_url = v.trim().to_string(),
+                "token" => token = v.trim().to_string(),
+                "expires_at" => expires_at = v.trim().parse().ok(),
+                _ => {}
+            }
+        }
+    }
+    let expires_at = expires_at?;
+    if username.is_empty() || service_url.is_empty() || token.is_empty() {
+        return None;
+    }
+    Some(Session {
+        username,
+        service_url,
+        token,
+        expires_at,
+    })
+}
+
+/// Write the session file with mode 0600 on Unix (the token inside is
+/// a usable credential until it expires or is revoked).
+pub fn save_session(path: &Path, session: &Session) -> Res<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        }
+    }
+    let content = format!(
+        "username={}\nservice_url={}\ntoken={}\nexpires_at={}\n",
+        session.username, session.service_url, session.token, session.expires_at
+    );
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        file.write_all(content.as_bytes())
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        // A pre-existing file keeps its old mode despite `mode`, so
+        // tighten it explicitly.
+        let _ = std::fs::set_permissions(
+            path,
+            std::os::unix::fs::PermissionsExt::from_mode(0o600),
+        );
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, content)
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
+pub fn clear_session(path: &Path) {
+    let _ = std::fs::remove_file(path);
 }
 
 /// Last successful sync/restore, persisted next to the snapshot.
@@ -329,19 +370,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn endpoint_normalization() {
+    fn service_url_normalization() {
+        assert_eq!(normalize_service_url(""), "");
+        assert_eq!(normalize_service_url("  "), "");
         assert_eq!(
-            normalize_endpoint("", "abc123"),
-            "https://abc123.r2.cloudflarestorage.com"
-        );
-        assert_eq!(normalize_endpoint("", ""), "");
-        assert_eq!(
-            normalize_endpoint("https://acct.r2.cloudflarestorage.com/", ""),
-            "https://acct.r2.cloudflarestorage.com"
+            normalize_service_url("https://example.workers.dev/"),
+            "https://example.workers.dev"
         );
         assert_eq!(
-            normalize_endpoint("acct.r2.cloudflarestorage.com", ""),
-            "https://acct.r2.cloudflarestorage.com"
+            normalize_service_url("example.workers.dev"),
+            "https://example.workers.dev"
+        );
+        assert_eq!(
+            normalize_service_url("localhost:8787"),
+            "http://localhost:8787"
+        );
+        assert_eq!(
+            normalize_service_url(" 127.0.0.1:8787/ "),
+            "http://127.0.0.1:8787"
+        );
+        assert_eq!(
+            normalize_service_url(DEFAULT_SERVICE_URL),
+            DEFAULT_SERVICE_URL
         );
     }
 
@@ -353,5 +403,44 @@ mod tests {
             action: "sync".to_string(),
         };
         assert_eq!(status_text(Some(&l)), "Last sync: 1970-01-01 00:00 UTC (to cloud)");
+    }
+
+    #[test]
+    fn session_roundtrip_and_clear() {
+        let dir = std::env::temp_dir()
+            .join(format!("y4y0-session-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("nested").join("session.txt");
+        let session = Session {
+            username: "alice".to_string(),
+            service_url: DEFAULT_SERVICE_URL.to_string(),
+            token: "ab".repeat(32),
+            expires_at: 1_800_000_000,
+        };
+        assert!(load_session(&path).is_none());
+        save_session(&path, &session).unwrap();
+        assert_eq!(load_session(&path), Some(session));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "session file must be chmod 600");
+        }
+        // Re-saving over a widened file tightens the mode again.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            save_session(&path, &load_session(&path).unwrap()).unwrap();
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        clear_session(&path);
+        assert!(load_session(&path).is_none());
+        // A file without a token is not a session.
+        std::fs::write(&path, "username=alice\nexpires_at=123\n").unwrap();
+        assert!(load_session(&path).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

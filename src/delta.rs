@@ -9,6 +9,8 @@
 //! stored at `chunks/<sha256-hex>`; the encrypted manifest at
 //! `manifest.enc` lists every hash in disk order plus the disk size, chunk
 //! size, and page settings JSON. There is no whole-snapshot cloud object.
+//! Those are the client-visible keys: the service stores them under
+//! `users/<username>/...` for the signed-in account (see `service.rs`).
 //!
 //! Keys are derived once per sync with PBKDF2-HMAC-SHA256 (600,000
 //! iterations), never per chunk: the manifest object uses a fresh salt per
@@ -31,8 +33,8 @@ use crate::crypto::{
     build_header, chunk_nonce, decrypt_with_key, derive_key, encrypt_with_key, new_salt_and_nonce,
     parse_header, sha256_hex, Header, PBKDF2_ITERATIONS, HEADER_LEN as ENC_HEADER_LEN,
 };
-use crate::manifest::{Manifest, CHUNK_SIZE, MANIFEST_NONCE_COUNTER};
-use crate::r2::ObjectStore;
+use crate::manifest::{Manifest, CHUNK_SIZE, MANIFEST_KEY, MANIFEST_NONCE_COUNTER};
+use crate::service::ObjectStore;
 use crate::snapshot::{
     chunk_count, disk_chunk_len, hash_disk_chunks, parse_snapshot, read_disk_chunk,
     write_snapshot_header,
@@ -50,9 +52,9 @@ pub struct SyncReport {
 }
 
 impl SyncReport {
-    pub fn message(&self, bucket: &str) -> String {
+    pub fn message(&self, who: &str) -> String {
         format!(
-            "Synced to R2 bucket \"{bucket}\": uploaded {} of {} — {} of {} chunks unchanged ({} uploaded).",
+            "Synced via the y4y0 Cloud service ({who}): uploaded {} of {} — {} of {} chunks unchanged ({} uploaded).",
             human_bytes(self.bytes_uploaded),
             human_bytes(self.disk_size),
             self.unchanged_chunks,
@@ -69,9 +71,9 @@ pub struct RestoreReport {
 }
 
 impl RestoreReport {
-    pub fn message(&self, bucket: &str) -> String {
+    pub fn message(&self, who: &str) -> String {
         format!(
-            "Restored {} snapshot from R2 bucket \"{bucket}\" ({} disk, {} chunks).",
+            "Restored {} snapshot via the y4y0 Cloud service ({who}) ({} disk, {} chunks).",
             human_bytes(self.snapshot_len),
             human_bytes(self.disk_size),
             self.total_chunks
@@ -235,7 +237,7 @@ pub(crate) fn sync_with_iterations(
         &json,
     ));
     store
-        .put(&cfg.manifest_key, &manifest_obj)
+        .put(MANIFEST_KEY, &manifest_obj)
         .map_err(|e| format!("cannot upload the manifest: {e}"))?;
     let bytes_uploaded = chunk_bytes_uploaded + manifest_obj.len() as u64;
 
@@ -262,7 +264,7 @@ pub fn restore_snapshot(
         return Err("empty passphrase".into());
     }
     let obj = store
-        .get(&cfg.manifest_key)
+        .get(MANIFEST_KEY)
         .map_err(|e| format!("cannot download the cloud manifest: {e}"))?;
     if obj.len() < ENC_HEADER_LEN {
         return Err("corrupt cloud manifest (truncated header)".into());
@@ -380,7 +382,6 @@ fn restore_chunks(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::manifest::MANIFEST_KEY;
     use crate::snapshot::build_snapshot_bytes;
     use std::sync::Mutex;
 
@@ -444,18 +445,12 @@ mod tests {
 
     fn test_cfg(dir: &Path, snapshot_name: &str, manifest_name: &str) -> Config {
         Config {
-            account_id: "test-account".to_string(),
-            access_key_id: "test-key".to_string(),
-            secret_access_key: "test-secret".to_string(),
-            bucket: "y4y0-cloud".to_string(),
-            region: "auto".to_string(),
-            endpoint_base: "http://127.0.0.1:9".to_string(),
-            object_key: "snapshot.enc".to_string(),
-            manifest_key: MANIFEST_KEY.to_string(),
+            service_url: "http://127.0.0.1:9".to_string(),
             snapshot_path: dir.join(snapshot_name),
             manifest_path: dir.join(manifest_name),
             config_path: dir.join("config.txt"),
             state_path: dir.join("state.txt"),
+            session_path: dir.join("session.txt"),
         }
     }
 

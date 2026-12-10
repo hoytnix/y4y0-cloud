@@ -6,7 +6,7 @@ name = "y4y0-cloud"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.92"
-description = "Manual system-tray sync of the y4y0 snapshot (data disk + page settings) to a private Cloudflare R2 bucket, encrypted with a passphrase."
+description = "Manual system-tray sync of the y4y0 snapshot (data disk + page settings) via the y4y0 Cloud service (per-user ciphertext storage in a private R2 bucket), encrypted with a passphrase."
 license = "GPL-2.0-or-later"
 
 [[bin]]
@@ -15,13 +15,15 @@ path = "src/main.rs"
 
 # Deliberately minimal, blocking-I/O dependencies to stay under 1 MB stripped:
 # - tray-icon (with muda menus) for the native tray icon and context menu
-# - ureq with native-tls (system TLS) instead of reqwest/rustls/ring
+# - ureq with native-tls (system TLS) instead of reqwest/rustls/ring; the
+#   service API is plain HTTPS + Bearer token (no request signing)
 # - chacha20poly1305 (XChaCha20-Poly1305 AEAD) for snapshot encryption
-# - sha2 + hmac for PBKDF2 key derivation and SigV4 signing
-# No async runtime, no webview, no AWS SDK.
+# - sha2 + hmac for PBKDF2 key derivation and chunk SHA-256
+# No async runtime, no webview, no AWS SDK, no direct R2 access.
 [dependencies]
 tray-icon = { version = "0.27", default-features = false }
 ureq = { version = "2", default-features = false, features = ["native-tls"] }
+native-tls = { version = "0.2", default-features = false }
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
 sha2 = { version = "0.10", default-features = false }
 hmac = { version = "0.12", default-features = false }
