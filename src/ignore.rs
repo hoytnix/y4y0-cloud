@@ -37,9 +37,14 @@
 //! the user file): the read-only OS image directories `/usr`, `/bin`,
 //! `/sbin`, `/lib`; the virtual filesystems `/proc`, `/sys`, `/dev`;
 //! the ephemeral tmpfs dirs `/run`, `/tmp`, `/var/run`, `/var/tmp`,
-//! `/var/cache`; and y4y0-cloud's own metadata files (the local
-//! manifest, state, session, and config files), so a sync never
-//! uploads its own metadata.
+//! `/var/cache`; root-only system files the normal user cannot read
+//! (package locks, `/etc/shadow` and friends, `/etc/sudoers.d/`,
+//! `/etc/ssl/private/`, the `/var/log/` tree, `/root/`), including
+//! their copies in distro overlay upper layers under
+//! `/data/distros/*/upper/`; overlayfs internals
+//! (`/data/distros/*/work/`, `/data/lost+found`); and y4y0-cloud's
+//! own metadata files (the local manifest, state, session, and
+//! config files), so a sync never uploads its own metadata.
 
 /// One parsed ignore rule.
 #[derive(Clone, Debug, PartialEq)]
@@ -64,6 +69,40 @@ pub struct IgnoreSet {
 pub const DEFAULT_IGNORE_DIRS: [&str; 12] = [
     "/usr/", "/bin/", "/sbin/", "/lib/", "/proc/", "/sys/", "/dev/", "/run/", "/tmp/",
     "/var/run/", "/var/tmp/", "/var/cache/",
+];
+
+/// Further patterns always excluded by default: root-only system
+/// files the normal user cannot read (so `--sync` never attempts
+/// them and never warns about them), logs, and overlayfs internals.
+/// The `**/`-prefixed patterns match both the live path (where `**`
+/// consumes zero segments, e.g. `/etc/shadow`) and the same file in
+/// a distro overlay upper layer (e.g.
+/// `/data/distros/debian/upper/etc/shadow`); the basename patterns
+/// (`lock`, ...) match at any depth for the same reason.
+pub const DEFAULT_IGNORE_PATTERNS: [&str; 17] = [
+    // dpkg/apt locks, including the triggers lock and the passwd
+    // lock (the apt archives lock also sits under `**/var/cache/`).
+    "lock",
+    "lock-frontend",
+    "**/triggers/Lock",
+    ".pwd.lock",
+    // Sensitive system files, live and in overlay upper layers.
+    "**/etc/shadow",
+    "**/etc/gshadow",
+    "**/etc/passwd-",
+    "**/etc/security/opasswd",
+    "**/etc/sudoers",
+    "**/etc/sudoers.d/",
+    "**/etc/ssl/private/",
+    // Logs, and the cache tree in overlay upper layers (which holds
+    // the apt archives lock/partial dir and the debconf passwords).
+    "**/var/log/",
+    "**/var/cache/",
+    "**/var/cache/debconf/passwords.dat",
+    // Overlayfs internals and root's home directory.
+    "/data/distros/*/work/",
+    "/data/lost+found/",
+    "/root/",
 ];
 
 /// Parse one ignore-file line. Returns `None` for blank lines and
@@ -130,6 +169,11 @@ impl IgnoreSet {
         let mut rules: Vec<IgnoreRule> = Vec::new();
         for dir in &DEFAULT_IGNORE_DIRS {
             if let Some(rule) = parse_ignore_line(dir) {
+                rules.push(rule);
+            }
+        }
+        for pattern in &DEFAULT_IGNORE_PATTERNS {
+            if let Some(rule) = parse_ignore_line(pattern) {
                 rules.push(rule);
             }
         }
@@ -354,6 +398,76 @@ mod tests {
         }
         assert!(s.is_ignored("/usr", true));
         assert!(s.is_ignored("/home/user/y4y0-cloud", true) == false);
+    }
+
+    #[test]
+    fn defaults_exclude_root_only_paths_live_and_overlay() {
+        // Every path --sync once warned about as unreadable in a real
+        // guest, in both its live form and its overlay upper-layer
+        // copy, must be ignored by default so the walk never tries
+        // to read it.
+        let s = default_only();
+        for p in [
+            "/data/distros/debian/upper/var/cache/apt/archives/lock",
+            "/data/distros/debian/upper/var/cache/debconf/passwords.dat",
+            "/data/distros/debian/upper/var/lib/dpkg/lock",
+            "/data/distros/debian/upper/var/lib/dpkg/lock-frontend",
+            "/data/distros/debian/upper/var/lib/dpkg/triggers/Lock",
+            "/data/distros/debian/upper/var/log/apt/term.log",
+            "/data/distros/debian/upper/etc/.pwd.lock",
+            "/data/distros/debian/upper/etc/gshadow",
+            "/data/distros/debian/upper/etc/passwd-",
+            "/data/distros/debian/upper/etc/shadow",
+            "/data/distros/debian/upper/etc/sudoers",
+            "/data/distros/debian/upper/etc/security/opasswd",
+            "/data/distros/debian/upper/etc/sudoers.d/kw-user",
+            "/etc/.pwd.lock",
+            "/etc/gshadow",
+            "/etc/passwd-",
+            "/etc/shadow",
+            "/etc/sudoers",
+            "/etc/security/opasswd",
+            "/etc/sudoers.d/README",
+            "/var/lib/dpkg/lock",
+            "/var/lib/dpkg/lock-frontend",
+            "/var/lib/dpkg/triggers/Lock",
+            "/var/log/btmp",
+            "/var/log/apt/term.log",
+        ] {
+            assert!(s.is_ignored(p, false), "{p} must be ignored by default");
+        }
+        for p in [
+            "/data/distros/debian/upper/var/cache",
+            "/data/distros/debian/upper/var/cache/apt/archives/partial",
+            "/data/distros/debian/upper/var/log",
+            "/data/distros/debian/upper/etc/ssl/private",
+            "/data/distros/debian/work",
+            "/data/distros/debian/work/work",
+            "/data/lost+found",
+            "/etc/ssl/private",
+            "/etc/sudoers.d",
+            "/root",
+            "/var/log",
+            "/var/log/apt",
+        ] {
+            assert!(s.is_ignored(p, true), "{p} must be ignored by default");
+        }
+        // Ordinary user files still sync, live and in the upper layer.
+        for p in [
+            "/home/user/notes.txt",
+            "/home/user/lockfile.txt",
+            "/data/blob.bin",
+            "/data/distros/debian/upper/home/user/notes.txt",
+            "/etc/hosts",
+            "/etc/ssl/cert.pem",
+            "/var/lib/dpkg/status",
+        ] {
+            assert!(!s.is_ignored(p, false), "{p} must not be ignored");
+        }
+        // A user negation still overrides a new default.
+        let s = set("!/var/log/keep.txt\n");
+        assert!(!s.is_ignored("/var/log/keep.txt", false));
+        assert!(s.is_ignored("/var/log/btmp", false));
     }
 
     #[test]

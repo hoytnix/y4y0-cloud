@@ -284,8 +284,16 @@ Built-in defaults (always applied unless a `!` negation in the user
 file overrides them): the read-only OS image directories `/usr`,
 `/bin`, `/sbin`, `/lib`; the virtual filesystems `/proc`, `/sys`,
 `/dev`; the ephemeral tmpfs dirs `/run`, `/tmp`, `/var/run`,
-`/var/tmp`, `/var/cache`; and y4y0-cloud's own metadata
-(`~/y4y0-cloud/manifest.json`, `state.txt`, `session.txt`,
+`/var/tmp`, `/var/cache`; root-only system files the normal user
+cannot read — package locks (`lock`, `lock-frontend`,
+`triggers/Lock`, `.pwd.lock`), `/etc/shadow`, `/etc/gshadow`,
+`/etc/passwd-`, `/etc/security/opasswd`, `/etc/sudoers`,
+`/etc/sudoers.d/`, `/etc/ssl/private/`, the debconf passwords file
+under `/var/cache/debconf/` — plus the whole `/var/log/` tree and
+`/root/`; the same files in a distro overlay upper layer under
+`/data/distros/*/upper/`; overlayfs internals
+(`/data/distros/*/work/`, `/data/lost+found`); and y4y0-cloud's own
+metadata (`~/y4y0-cloud/manifest.json`, `state.txt`, `session.txt`,
 `config.txt`, and the legacy snapshot-file location), so a sync never
 uploads its own metadata. Note `/home/user/.y4y0ignore` itself is not
 ignored: it syncs as a regular file, so your ignore rules travel with

@@ -1523,6 +1523,82 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn default_ignored_unreadable_paths_produce_no_warnings() {
+        // A guest-shaped tree whose root-only files and directories
+        // cannot be read as the normal user: built-in defaults must
+        // skip them silently (never attempted, no warning), while
+        // ordinary files under /home and /data still sync.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir("root-only-defaults");
+        let cfg = test_cfg(&dir);
+        let store = MemoryStore::new();
+        put(&dir, "home/user/notes.txt", b"notes");
+        put(&dir, "data/blob.bin", b"blob");
+        for rel in [
+            "var/lib/dpkg/lock",
+            "etc/shadow",
+            "var/log/btmp",
+            "data/distros/debian/upper/var/lib/dpkg/lock",
+            "data/distros/debian/upper/etc/shadow",
+        ] {
+            put(&dir, rel, b"secret");
+            std::fs::set_permissions(dir.join(rel), std::fs::Permissions::from_mode(0o000))
+                .unwrap();
+        }
+        for rel in [
+            "root",
+            "etc/ssl/private",
+            "data/distros/debian/work",
+            "data/lost+found",
+        ] {
+            put(&dir, &format!("{rel}/inside.txt"), b"secret");
+            std::fs::set_permissions(dir.join(rel), std::fs::Permissions::from_mode(0o000))
+                .unwrap();
+        }
+        let rep = sync_root(&store, &cfg, &dir, "pw");
+        assert_eq!(rep.skipped_files, 0, "default-ignored paths must not warn");
+        let paths = manifest_paths(&cfg);
+        assert!(paths.contains(&"/home/user/notes.txt".to_string()), "{paths:?}");
+        assert!(paths.contains(&"/data/blob.bin".to_string()), "{paths:?}");
+        assert!(
+            !paths.iter().any(|p| p.contains("shadow")
+                || p.contains("dpkg/lock")
+                || p.contains("/root/")
+                || p.contains("lost+found")
+                || p.contains("/work/")
+                || p.contains("/private/")
+                || p.contains("btmp")),
+            "{paths:?}"
+        );
+        // Restore permissions so cleanup can remove the tree.
+        for rel in [
+            "var/lib/dpkg/lock",
+            "etc/shadow",
+            "var/log/btmp",
+            "data/distros/debian/upper/var/lib/dpkg/lock",
+            "data/distros/debian/upper/etc/shadow",
+        ] {
+            let _ = std::fs::set_permissions(
+                dir.join(rel),
+                std::fs::Permissions::from_mode(0o644),
+            );
+        }
+        for rel in [
+            "root",
+            "etc/ssl/private",
+            "data/distros/debian/work",
+            "data/lost+found",
+        ] {
+            let _ = std::fs::set_permissions(
+                dir.join(rel),
+                std::fs::Permissions::from_mode(0o755),
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn symlinks_are_not_followed_or_synced() {
         let dir = tempdir("symlinks");
         let cfg = test_cfg(&dir);
