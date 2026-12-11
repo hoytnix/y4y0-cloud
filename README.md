@@ -113,6 +113,20 @@ Later operations reuse the stored session token (30-day expiry)
 without prompting until it expires, is revoked, or you choose
 **Sign out**.
 
+Inside a y4y0 guest (the page's Debian/Alpine, where the first-launch
+script installs this app), the built-in default service URL is the
+plain-HTTP form of the same service,
+`http://y4y0-cloud-service.michael-hoyt.workers.dev`. The guest's
+network path (the Wisp Worker) cannot open TCP to the
+Cloudflare-hosted service, so the page answers that host name itself
+and proxies the requests over HTTPS to the real service: the
+plain-HTTP leg ends at the page inside your own browser/guest, the
+page-to-service leg is HTTPS, and sync bodies stay ciphertext. (The
+service sends no CORS headers, which is why the page server proxies
+it instead of fetching it directly.) An explicit
+`Y4Y0_CLOUD_SERVICE_URL` or `service_url=` overrides the default
+everywhere, guest included; on a host the default stays HTTPS.
+
 The session token lives in `session.txt` next to `config.txt`
 (`~/y4y0-cloud/` by default), written with mode 0600. It is covered by
 this repo's `.gitignore`: never commit or share it — anyone holding it

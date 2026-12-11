@@ -23,6 +23,16 @@
 //! Config file keys mirror those names: service_url, snapshot_path,
 //! manifest_path. A relative snapshot_path or manifest_path in the
 //! config file is relative to the config file's folder.
+//!
+//! The one exception to "explicit wins": with no service URL set at
+//! all, the built-in default is the plain-HTTP form of the same
+//! service inside a y4y0 guest ([`in_y4y0_guest`]), where the page
+//! answers that host name itself and proxies to the HTTPS service —
+//! the guest's Wisp path cannot open TCP to the Cloudflare-hosted
+//! service, and the service sends no CORS headers for a direct page
+//! fetch. The plain-HTTP leg ends at the page inside the user's own
+//! browser/guest; the page-to-service leg is HTTPS. An explicit
+//! `Y4Y0_CLOUD_SERVICE_URL` / `service_url=` always stands as given.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -33,6 +43,16 @@ use crate::util::{expand_tilde, home_dir, Res};
 /// `Y4Y0_CLOUD_SERVICE_URL` or `service_url=` in the config file
 /// (for example `http://127.0.0.1:8787` against local `wrangler dev`).
 pub const DEFAULT_SERVICE_URL: &str = "https://y4y0-cloud-service.michael-hoyt.workers.dev";
+/// The same service over plain HTTP, for inside a y4y0 guest: the page
+/// routes this host name to its own `/cloud-service` proxy (which
+/// fetches the HTTPS service), so the request never takes the guest's
+/// Wisp TCP path to Cloudflare. Used only as the built-in default
+/// (no env/config URL set) and only in a guest ([`in_y4y0_guest`]).
+pub const GUEST_SERVICE_URL: &str = "http://y4y0-cloud-service.michael-hoyt.workers.dev";
+/// Files that exist only inside a y4y0 guest: the distro images' distro
+/// id (`/usr/lib/kw-distro`, read by the first-launch script) and the
+/// base initramfs's boot marker (`/run/kw-base`).
+const GUEST_MARKERS: [&str; 2] = ["/usr/lib/kw-distro", "/run/kw-base"];
 pub const SNAPSHOT_FILENAME: &str = "snapshot.y4y0snap";
 pub const MANIFEST_FILENAME: &str = "manifest.json";
 pub const CONFIG_FILENAME: &str = "config.txt";
@@ -116,6 +136,27 @@ pub fn normalize_service_url(raw: &str) -> String {
     }
 }
 
+fn in_guest_markers(markers: &[&str]) -> bool {
+    markers.iter().any(|m| Path::new(m).exists())
+}
+
+/// Inside a y4y0 guest (a distro image or the base shell)? Hosts never
+/// carry the markers, so the tray app and host CLI are unaffected.
+pub fn in_y4y0_guest() -> bool {
+    in_guest_markers(&GUEST_MARKERS)
+}
+
+/// The service URL to use: an explicit one (env or config file, already
+/// normalized; `None` when neither set one) stands as given; the
+/// built-in default is plain HTTP in a guest and HTTPS elsewhere.
+fn resolve_service_url(explicit: Option<String>, in_guest: bool) -> String {
+    match explicit {
+        Some(url) => url,
+        None if in_guest => GUEST_SERVICE_URL.to_string(),
+        None => DEFAULT_SERVICE_URL.to_string(),
+    }
+}
+
 fn default_dir() -> PathBuf {
     match home_dir() {
         Some(h) => h.join("y4y0-cloud"),
@@ -138,11 +179,12 @@ impl Config {
         };
         let file = parse_config_file(&config_path);
 
-        let mut service_url =
+        let picked =
             normalize_service_url(&pick(&["Y4Y0_CLOUD_SERVICE_URL"], &file, "service_url"));
-        if service_url.is_empty() {
-            service_url = DEFAULT_SERVICE_URL.to_string();
-        }
+        let service_url = resolve_service_url(
+            if picked.is_empty() { None } else { Some(picked) },
+            in_y4y0_guest(),
+        );
 
         let snapshot_path = if let Some(p) =
             first_env(&["Y4Y0_SNAPSHOT_PATH", "Y4Y0_CLOUD_SNAPSHOT_PATH"])
@@ -393,6 +435,45 @@ mod tests {
             normalize_service_url(DEFAULT_SERVICE_URL),
             DEFAULT_SERVICE_URL
         );
+    }
+
+    #[test]
+    fn guest_default_service_url() {
+        // No explicit URL: plain HTTP in a guest, HTTPS on a host.
+        assert_eq!(resolve_service_url(None, true), GUEST_SERVICE_URL);
+        assert_eq!(resolve_service_url(None, false), DEFAULT_SERVICE_URL);
+        assert!(GUEST_SERVICE_URL.starts_with("http://"));
+        assert_eq!(
+            GUEST_SERVICE_URL.strip_prefix("http://"),
+            DEFAULT_SERVICE_URL.strip_prefix("https://"),
+            "the guest default is the same service, plain HTTP"
+        );
+        // An explicit URL always stands, in a guest too.
+        for url in [
+            "https://custom.example",
+            "http://127.0.0.1:8787",
+            DEFAULT_SERVICE_URL,
+        ] {
+            assert_eq!(resolve_service_url(Some(url.to_string()), true), url);
+            assert_eq!(resolve_service_url(Some(url.to_string()), false), url);
+        }
+    }
+
+    #[test]
+    fn guest_marker_detection() {
+        let dir = std::env::temp_dir().join(format!("y4y0-guest-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let present = dir.join("kw-distro");
+        std::fs::write(&present, "debian\n").unwrap();
+        let absent = dir.join("kw-base");
+        let present_s = present.to_str().unwrap();
+        let absent_s = absent.to_str().unwrap();
+        assert!(in_guest_markers(&[present_s]));
+        assert!(in_guest_markers(&[absent_s, present_s]));
+        assert!(!in_guest_markers(&[absent_s]));
+        assert!(!in_guest_markers(&[]));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
