@@ -49,13 +49,13 @@ use crate::util::{expand_tilde, home_dir, Res};
 /// The deployed y4y0 Cloud service. Override with
 /// `Y4Y0_CLOUD_SERVICE_URL` or `service_url=` in the config file
 /// (for example `http://127.0.0.1:8787` against local `wrangler dev`).
-pub const DEFAULT_SERVICE_URL: &str = "https://y4y0-cloud-service.michael-hoyt.workers.dev";
+pub const DEFAULT_SERVICE_URL: &str = "https://sync.y4y0.com";
 /// The same service over plain HTTP, for inside a y4y0 guest: the page
 /// routes this host name to its own `/cloud-service` proxy (which
 /// fetches the HTTPS service), so the request never takes the guest's
 /// Wisp TCP path to Cloudflare. Used only as the built-in default
 /// (no env/config URL set) and only in a guest ([`in_y4y0_guest`]).
-pub const GUEST_SERVICE_URL: &str = "http://y4y0-cloud-service.michael-hoyt.workers.dev";
+pub const GUEST_SERVICE_URL: &str = "http://sync.y4y0.com";
 /// Files that exist only inside a y4y0 guest: the distro images' distro
 /// id (`/usr/lib/kw-distro`, read by the first-launch script) and the
 /// base initramfs's boot marker (`/run/kw-base`).

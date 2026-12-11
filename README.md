@@ -115,7 +115,7 @@ without prompting until it expires, is revoked, or you choose
 Inside a y4y0 guest (the page's Debian/Alpine, where the first-launch
 script installs this app), the built-in default service URL is the
 plain-HTTP form of the same service,
-`http://y4y0-cloud-service.michael-hoyt.workers.dev`. The guest's
+`http://sync.y4y0.com`. The guest's
 network path (the Wisp Worker) cannot open TCP to the
 Cloudflare-hosted service, so the page answers that host name itself
 and proxies the requests over HTTPS to the real service: the
@@ -149,7 +149,7 @@ elsewhere):
 
 | Setting | Env var(s) | Config key | Default |
 | --- | --- | --- | --- |
-| Service URL | `Y4Y0_CLOUD_SERVICE_URL` | `service_url` | `https://y4y0-cloud-service.michael-hoyt.workers.dev` |
+| Service URL | `Y4Y0_CLOUD_SERVICE_URL` | `service_url` | `https://sync.y4y0.com` |
 | Local manifest copy | `Y4Y0_CLOUD_MANIFEST_PATH` | `manifest_path` | `~/y4y0-cloud/manifest.json` |
 | Ignore file | `Y4Y0_CLOUD_IGNORE_PATH` | — | `~/.y4y0ignore` |
 | Page settings file | `Y4Y0_CLOUD_SETTINGS_PATH` | — | `~/.config/y4y0/settings.json` |
