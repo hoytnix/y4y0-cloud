@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 Michael Hoyt
 
-//! Configuration resolution for the y4y0 Cloud service URL, snapshot
-//! path, and sign-in session file.
+//! Configuration resolution for the y4y0 Cloud service URL, manifest
+//! path, ignore file, settings file, and sign-in session file.
 //!
 //! Priority: environment variables, then the local config file, then
 //! defaults. No storage credentials live here any more: the app signs
@@ -14,15 +14,22 @@
 //!
 //! Environment variables (first non-empty wins):
 //!   service:  Y4Y0_CLOUD_SERVICE_URL        (config key: service_url)
-//!   snapshot: Y4Y0_SNAPSHOT_PATH, Y4Y0_CLOUD_SNAPSHOT_PATH (snapshot_path)
 //!   manifest: Y4Y0_CLOUD_MANIFEST_PATH      (local copy; manifest_path)
 //!   config:   Y4Y0_CLOUD_CONFIG             (default ~/y4y0-cloud/config.txt)
 //!   session:  Y4Y0_CLOUD_SESSION_PATH       (default session.txt next
 //!             to the config file)
+//!   ignore:   Y4Y0_CLOUD_IGNORE_PATH        (default ~/.y4y0ignore)
+//!   settings: Y4Y0_CLOUD_SETTINGS_PATH      (default
+//!             ~/.config/y4y0/settings.json, the page settings file)
 //!
-//! Config file keys mirror those names: service_url, snapshot_path,
-//! manifest_path. A relative snapshot_path or manifest_path in the
-//! config file is relative to the config file's folder.
+//! Config file keys mirror those names: service_url, manifest_path.
+//! A relative manifest_path in the config file is relative to the
+//! config file's folder. The legacy `snapshot_path` key (and the
+//! Y4Y0_SNAPSHOT_PATH / Y4Y0_CLOUD_SNAPSHOT_PATH variables) are still
+//! parsed for compatibility but no longer used: sync reads the live
+//! filesystem and restore writes it directly; there is no snapshot
+//! file any more. The old snapshot location is still excluded from
+//! sync as metadata.
 //!
 //! The one exception to "explicit wins": with no service URL set at
 //! all, the built-in default is the plain-HTTP form of the same
@@ -63,7 +70,16 @@ pub const STATE_FILENAME: &str = "state.txt";
 pub struct Config {
     /// Base URL of the y4y0 Cloud service, no trailing slash.
     pub service_url: String,
+    /// Legacy snapshot-file location. Unused by sync/restore (they
+    /// read and write the live filesystem); kept so old config files
+    /// keep parsing, and excluded from sync as metadata.
     pub snapshot_path: PathBuf,
+    /// User ignore file (`~/.y4y0ignore` unless overridden).
+    pub ignore_path: PathBuf,
+    /// Page settings file (`~/.config/y4y0/settings.json` unless
+    /// overridden): synced as a regular file, mirrored in the
+    /// manifest `settings` field.
+    pub settings_path: PathBuf,
     /// Local plaintext copy of the last synced/restored manifest JSON.
     pub manifest_path: PathBuf,
     pub config_path: PathBuf,
@@ -233,9 +249,27 @@ impl Config {
             None => sibling_in_config_dir(&config_path, SESSION_FILENAME),
         };
 
+        let ignore_path = match first_env(&["Y4Y0_CLOUD_IGNORE_PATH"]) {
+            Some(p) => expand_tilde(&p),
+            None => match home_dir() {
+                Some(h) => h.join(".y4y0ignore"),
+                None => PathBuf::from(".y4y0ignore"),
+            },
+        };
+
+        let settings_path = match first_env(&["Y4Y0_CLOUD_SETTINGS_PATH"]) {
+            Some(p) => expand_tilde(&p),
+            None => match home_dir() {
+                Some(h) => h.join(".config").join("y4y0").join("settings.json"),
+                None => PathBuf::from(".config/y4y0/settings.json"),
+            },
+        };
+
         Config {
             service_url,
             snapshot_path,
+            ignore_path,
+            settings_path,
             manifest_path,
             config_path,
             state_path,
@@ -357,7 +391,7 @@ pub fn clear_session(path: &Path) {
     let _ = std::fs::remove_file(path);
 }
 
-/// Last successful sync/restore, persisted next to the snapshot.
+/// Last successful sync/restore, persisted next to the config file.
 pub struct LastSync {
     pub unix: u64,
     pub action: String, // "sync" or "restore"

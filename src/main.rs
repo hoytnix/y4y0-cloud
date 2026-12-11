@@ -2,15 +2,18 @@
 // Copyright (C) 2026 Michael Hoyt
 
 //! y4y0 Cloud: a plain Rust system-tray app (no Tauri, no webview) that
-//! manually syncs the y4y0 snapshot file — the files on the y4y0
-//! filesystem plus page settings JSON — through the y4y0 Cloud service,
-//! encrypted with a passphrase. The service (username/password accounts, Worker + D1 in
+//! manually syncs the live filesystem — every file under `/` minus the
+//! ignore rules (`~/.y4y0ignore` plus built-in defaults), including the
+//! page settings file — through the y4y0 Cloud service, encrypted with
+//! a passphrase. The app runs inside the guest and reads/writes the
+//! filesystem directly; there is no snapshot file and no page
+//! export/import step. The service (username/password accounts, Worker + D1 in
 //! `~/Dev/y4y0-cloud-service`) mediates access to the shared private R2
 //! bucket server-side; this app never holds R2 credentials and only
 //! ever sends ciphertext. Sync is manual only: "Sync to cloud" uploads
-//! (then cleans up orphaned chunks), "Restore from cloud" downloads, and
-//! "Clean up cloud storage" frees orphaned chunks on demand. There is no
-//! background sync.
+//! (then cleans up orphaned chunks), "Restore from cloud" downloads and
+//! writes the files back, and "Clean up cloud storage" frees orphaned
+//! chunks on demand. There is no background sync.
 //!
 //! Run with no arguments for the tray icon. The `--sync`, `--restore`,
 //! `--cleanup`, `--login`, `--logout`, and `--check` flags run the same operations
@@ -20,10 +23,10 @@
 mod config;
 mod crypto;
 mod delta;
+mod ignore;
 mod manifest;
 mod prompt;
 mod service;
-mod snapshot;
 mod util;
 
 use std::path::PathBuf;
@@ -36,20 +39,20 @@ use delta::{cleanup_cloud, restore_snapshot, sync_snapshot, CleanupReport, Resto
 use service::{ensure_session, ServiceStore};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIconBuilder, TrayIconEvent};
-use util::{human_bytes, now_unix, Res};
+use util::{now_unix, Res};
 
-const VERSION: &str = "0.1.3";
+const VERSION: &str = "0.1.4";
 const USAGE: &str = "\
-y4y0-cloud — manual tray sync of the y4y0 snapshot via the y4y0 Cloud service
+y4y0-cloud — manual tray sync of the live filesystem via the y4y0 Cloud service
 
 USAGE:
   y4y0-cloud            Run in the system tray (menu: Sync / Restore / Clean up / Sign out / Quit)
-  y4y0-cloud --sync     Upload only the files that changed (file-level delta sync), then clean up orphans
-  y4y0-cloud --restore  Download the manifest and file chunks, reassemble the snapshot
+  y4y0-cloud --sync     Walk / and upload only the files that changed (file-level delta sync), then clean up orphans
+  y4y0-cloud --restore  Download the manifest and file chunks, write the files back to their paths
   y4y0-cloud --cleanup  Delete cloud objects the manifest no longer references (frees quota)
   y4y0-cloud --login    Sign in to the service and store the session token
   y4y0-cloud --logout   Revoke the stored session and sign out locally
-  y4y0-cloud --check    Show service sign-in state and snapshot settings (secrets hidden)
+  y4y0-cloud --check    Show service sign-in state and sync settings (secrets hidden)
   y4y0-cloud --version  Print the version
   y4y0-cloud --help     Show this help
 
@@ -58,11 +61,13 @@ CONFIGURATION:
   sign-in with an unused username creates the account). The session token
   is stored in session.txt next to config.txt (chmod 600). The service URL
   comes from Y4Y0_CLOUD_SERVICE_URL or service_url= in the config file,
-  with a built-in default (see README). The snapshot defaults to
-  ~/y4y0-cloud/snapshot.y4y0snap. The separate sync passphrase (snapshot
-  encryption) is prompted for, or read from Y4Y0_CLOUD_PASSPHRASE when set;
-  account credentials for scripts come from Y4Y0_CLOUD_USERNAME and
-  Y4Y0_CLOUD_PASSWORD.
+  with a built-in default (see README). Sync reads the live filesystem
+  under / directly (no snapshot file), minus the ignore rules in
+  ~/.y4y0ignore plus built-in defaults (see README, \"Ignore file\"); the
+  local manifest of the last sync is ~/y4y0-cloud/manifest.json. The
+  separate sync passphrase (encryption) is prompted for, or read from
+  Y4Y0_CLOUD_PASSPHRASE when set; account credentials for scripts come
+  from Y4Y0_CLOUD_USERNAME and Y4Y0_CLOUD_PASSWORD.
 ";
 
 #[derive(Clone, Copy, PartialEq)]
@@ -256,12 +261,23 @@ fn cli_check() -> i32 {
         "  config exists: {}",
         if cfg.config_path.exists() { "yes" } else { "no" }
     );
-    println!("  snapshot file: {}", cfg.snapshot_path.display());
+    println!("  sync root:     / (the live filesystem, read directly)");
     println!(
-        "  snapshot size: {}",
-        match std::fs::metadata(&cfg.snapshot_path) {
-            Ok(m) => human_bytes(m.len()),
-            Err(_) => "missing (export it from the y4y0 page first)".to_string(),
+        "  ignore file:   {} ({})",
+        cfg.ignore_path.display(),
+        if cfg.ignore_path.exists() {
+            "exists"
+        } else {
+            "missing (built-in defaults only)"
+        }
+    );
+    println!(
+        "  settings file: {} ({})",
+        cfg.settings_path.display(),
+        if cfg.settings_path.exists() {
+            "exists"
+        } else {
+            "missing"
         }
     );
     println!("  state file:    {}", cfg.state_path.display());

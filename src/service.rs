@@ -587,9 +587,8 @@ mod tests {
     use super::*;
     use crate::config::load_session;
     use crate::crypto::sha256_hex;
-    use crate::delta::{restore_snapshot, sync_with_iterations};
+    use crate::delta::{restore_filesystem_with, sync_filesystem_with};
     use crate::manifest::CHUNK_SIZE;
-    use crate::snapshot::build_snapshot_bytes;
     use std::collections::HashMap;
     use std::io::{BufRead, BufReader, Write};
     use std::net::{TcpListener, TcpStream};
@@ -926,14 +925,25 @@ mod tests {
     }
 
     fn mock_cfg(dir: &Path, url: &str) -> Config {
+        // Metadata sits directly under `dir` (the walked test root),
+        // so the default metadata ignores must exclude `manifest.json`
+        // from the walk exactly as in production.
         Config {
             service_url: url.to_string(),
             snapshot_path: dir.join("snapshot.y4y0snap"),
+            ignore_path: dir.join(".y4y0ignore"),
+            settings_path: dir.join("home/user/.config/y4y0/settings.json"),
             manifest_path: dir.join("manifest.json"),
             config_path: dir.join("config.txt"),
             state_path: dir.join("state.txt"),
             session_path: dir.join("session.txt"),
         }
+    }
+
+    fn put_guest(root: &Path, guest: &str, bytes: &[u8]) {
+        let path = root.join(guest);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, bytes).unwrap();
     }
 
     #[test]
@@ -1016,21 +1026,13 @@ mod tests {
         let mut mock = MockService::start(HashMap::new());
         let cfg = mock_cfg(&dir, &mock.url.clone());
         let store = ServiceStore::new(&mock.url, MOCK_TOKEN);
-        // One small file and one file larger than one 1 MiB chunk.
+        // One small file and one file larger than one 1 MiB chunk,
+        // written directly in the walked test root (no snapshot file).
         let big: Vec<u8> = (0..(CHUNK_SIZE + 123)).map(|i| (i % 251) as u8).collect();
-        std::fs::write(
-            &cfg.snapshot_path,
-            build_snapshot_bytes(
-                b"{}",
-                &[
-                    ("notes.txt", Some(0o644), b"alpha".as_slice()),
-                    ("big.bin", None, &big),
-                ],
-            ),
-        )
-        .unwrap();
+        put_guest(&dir, "notes.txt", b"alpha");
+        put_guest(&dir, "big.bin", &big);
 
-        let rep1 = sync_with_iterations(&store, &cfg, "pw", 1_000).unwrap();
+        let rep1 = sync_filesystem_with(&store, &cfg, "pw", 1_000, &dir).unwrap();
         assert_eq!(rep1.uploaded_files, 2);
         assert_eq!(rep1.uploaded_chunks, 3, "1 notes chunk + 2 big chunks");
         assert_eq!(mock.put_count(), 4, "3 file chunks + manifest over HTTP");
@@ -1043,18 +1045,8 @@ mod tests {
             "big file's second chunk stored under files/<file-hash>/1"
         );
 
-        std::fs::write(
-            &cfg.snapshot_path,
-            build_snapshot_bytes(
-                b"{}",
-                &[
-                    ("notes.txt", Some(0o644), b"alpha!".as_slice()),
-                    ("big.bin", None, &big),
-                ],
-            ),
-        )
-        .unwrap();
-        let rep2 = sync_with_iterations(&store, &cfg, "pw", 1_000).unwrap();
+        put_guest(&dir, "notes.txt", b"alpha!");
+        let rep2 = sync_filesystem_with(&store, &cfg, "pw", 1_000, &dir).unwrap();
         assert_eq!(rep2.uploaded_files, 1, "second sync uploads only the changed file");
         assert_eq!(rep2.uploaded_chunks, 1);
         assert_eq!(mock.put_count(), 6, "one chunk + manifest more");
@@ -1068,17 +1060,21 @@ mod tests {
             "orphaned old chunk deleted by auto-cleanup"
         );
 
+        let dir2 = tempdir("delta-http-restore");
         let cfg2 = Config {
-            snapshot_path: dir.join("restored.y4y0snap"),
-            manifest_path: dir.join("restored-manifest.json"),
+            manifest_path: dir2.join("manifest.json"),
+            ignore_path: dir2.join(".y4y0ignore"),
+            settings_path: dir2.join("home/user/.config/y4y0/settings.json"),
             ..cfg.clone()
         };
-        restore_snapshot(&store, &cfg2, "pw").unwrap();
+        restore_filesystem_with(&store, &cfg2, "pw", &dir2).unwrap();
         assert_eq!(
-            std::fs::read(&cfg2.snapshot_path).unwrap(),
-            std::fs::read(&cfg.snapshot_path).unwrap(),
-            "restore over HTTP is byte-identical"
+            std::fs::read(dir2.join("notes.txt")).unwrap(),
+            b"alpha!",
+            "restore over HTTP writes the file directly"
         );
+        assert_eq!(std::fs::read(dir2.join("big.bin")).unwrap(), big);
+        let _ = std::fs::remove_dir_all(&dir2);
         assert!(
             mock.objects.lock().unwrap().contains_key("manifest.enc"),
             "manifest object stored by the mock service"
@@ -1105,11 +1101,7 @@ mod tests {
         let mut mock = MockService::start(HashMap::new());
         let cfg = mock_cfg(&dir, &mock.url.clone());
         let store = ServiceStore::new(&mock.url, MOCK_TOKEN);
-        std::fs::write(
-            &cfg.snapshot_path,
-            build_snapshot_bytes(b"{}", &[("notes.txt", None, b"alpha")]),
-        )
-        .unwrap();
+        put_guest(&dir, "notes.txt", b"alpha");
 
         // A normal upload succeeds first.
         store.put("manifest.enc", b"x").unwrap();
@@ -1122,7 +1114,7 @@ mod tests {
         assert!(err.contains("storage quota exceeded: 11 GB limit"), "got: {err}");
         assert!(err.contains("HTTP 413"), "got: {err}");
 
-        let err = match sync_with_iterations(&store, &cfg, "pw", 1_000) {
+        let err = match sync_filesystem_with(&store, &cfg, "pw", 1_000, &dir) {
             Ok(_) => panic!("sync under quota must fail"),
             Err(e) => e,
         };

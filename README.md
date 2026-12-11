@@ -7,23 +7,22 @@ A plain Rust desktop app that lives in the system tray and manually syncs
 your y4y0 state to the cloud. No Tauri, no webview, no JavaScript runtime,
 no background or automatic sync: you click, it syncs.
 
-The state that follows you between machines has two parts, both carried in
-one file-level snapshot file:
-
-- the individual files on the y4y0 filesystem (each file tracked on its
-  own, with one hash per file), and
-- the page settings (the `kw.settings` JSON from localStorage: distro,
-  memory, CPUs, network, display, sound).
+The app runs **inside the guest**, so it syncs the live filesystem
+directly — there is no snapshot file and no page export/import step.
+`--sync` walks every file under `/` (minus the ignore rules, see
+*Ignore file* below), and `--restore` writes the files back to their
+paths. The page settings (`kw.settings` from localStorage: distro,
+memory, CPUs, network, display, sound) travel as an ordinary file in
+that walk (see *Page settings* below).
 
 Sync is file-level: the app computes one SHA-256 hash per file and uploads
 only the files whose hash changed. A large file may be split into chunks
 for transfer and storage, but chunks are not individually hashed for
-change detection — there is one hash per file. The host app does not parse
-ext4 and does not rebuild disk images; the page/guest enumerates the files
-and produces the snapshot (the page companion, a separate follow-up — see
-*Snapshot file: page companion spec* below).
+change detection — there is one hash per file. The app does not parse
+ext4 and does not rebuild disk images; it reads and writes the guest's
+own files in place.
 
-This app moves that snapshot file to and from the **y4y0 Cloud
+This app moves those files to and from the **y4y0 Cloud
 service** (`~/Dev/y4y0-cloud-service`: a Cloudflare Worker with D1
 accounts), encrypted with a passphrase you supply. You sign in with an
 account username and password; the service holds the storage access
@@ -35,7 +34,7 @@ ciphertext is uploaded, because the disk contains secrets (API keys,
 config, models). Do not use the public `y4y0-mirror` release bucket
 for this. The account password and the sync passphrase are different
 secrets: the first signs you in, the second (known only to you)
-encrypts the snapshot data; the service never sees it.
+encrypts the synced data; the service never sees it.
 
 ## Tray menu
 
@@ -49,7 +48,7 @@ Clicking the tray icon (a cloud glyph in the macOS menu bar) opens:
   (the result reports bytes uploaded vs. total file size)
 - `Restore from cloud` — download the manifest and each file's chunks,
   decrypt and reassemble them (verifying each file's single hash), and
-  replace the local snapshot for the page to import
+  write the files directly back to their paths on the filesystem
 - `Clean up cloud storage` — delete cloud objects the current manifest
   no longer references (orphaned old chunks), freeing quota; also runs
   automatically right after each successful sync
@@ -74,7 +73,7 @@ cargo build --release
 
 The release profile is size-first (`opt-level = "z"`, fat LTO,
 `panic = "abort"`, stripped, single codegen unit). The stripped binary is
-930,992 bytes (909 KiB, under the 1 MiB budget): blocking I/O only, with `tray-icon`
+947,680 bytes (925 KiB, under the 1 MiB budget): blocking I/O only, with `tray-icon`
 (native tray + `muda` menus), `ureq` over the system TLS stack (no
 `reqwest`, no Rustls/ring; the service API is HTTPS + Bearer token,
 with the `native-tls` connector passed explicitly), hand-rolled JSON
@@ -151,8 +150,9 @@ elsewhere):
 | Setting | Env var(s) | Config key | Default |
 | --- | --- | --- | --- |
 | Service URL | `Y4Y0_CLOUD_SERVICE_URL` | `service_url` | `https://y4y0-cloud-service.michael-hoyt.workers.dev` |
-| Snapshot file | `Y4Y0_SNAPSHOT_PATH`, `Y4Y0_CLOUD_SNAPSHOT_PATH` | `snapshot_path` | `~/y4y0-cloud/snapshot.y4y0snap` |
-| Local manifest copy | `Y4Y0_CLOUD_MANIFEST_PATH` | `manifest_path` | `manifest.json` next to the snapshot |
+| Local manifest copy | `Y4Y0_CLOUD_MANIFEST_PATH` | `manifest_path` | `~/y4y0-cloud/manifest.json` |
+| Ignore file | `Y4Y0_CLOUD_IGNORE_PATH` | — | `~/.y4y0ignore` |
+| Page settings file | `Y4Y0_CLOUD_SETTINGS_PATH` | — | `~/.config/y4y0/settings.json` |
 | Config file | `Y4Y0_CLOUD_CONFIG` | — | `~/y4y0-cloud/config.txt` |
 | Session file | `Y4Y0_CLOUD_SESSION_PATH` | — | `session.txt` next to the config file |
 
@@ -178,27 +178,34 @@ token can only ever reach its own prefix:
   file's hash plus its index (files with different hashes never share a
   chunk object, even when chunk bytes coincide). An empty file
   has zero chunks and therefore no objects.
-- `manifest.enc` — the encrypted manifest: one entry per file (path,
-  size, the file's single SHA-256, chunk count, chunk size, and mode
-  where the page provided one), plus the global chunk size and the page
-  settings JSON. See *Snapshot file: page companion spec* for the exact
-  manifest JSON.
+- `manifest.enc` — the encrypted manifest: one entry per file (absolute
+  guest path, size, the file's single SHA-256, chunk count, chunk size,
+  and mode), plus the global chunk size and a mirror of the page
+  settings JSON. See *Manifest* below for the exact manifest JSON.
 
-Each sync computes every file's one SHA-256, uploads the chunks of only
-the files whose hash is absent from the local manifest copy (already
-known to be in the cloud — including a renamed file with identical
-contents, and a second file with identical contents), then uploads the
-new manifest and updates the local copy (`manifest.json` next to the
-snapshot). A mode-only or settings-only change uploads no file chunks,
-only the manifest. Restore downloads the manifest and, for each file,
-its chunks by file hash + index in order, concatenates them, verifies
-the reassembled file's SHA-256 matches the manifest's single hash and
-its size, and writes the reassembled file-level snapshot to the local
-snapshot location atomically (decrypt to a `.tmp` file, rename on
-success), so a wrong passphrase or a truncated download never clobbers
-your current snapshot and never places restored files. The sync result
-reports the saving, e.g. "uploaded 12 KiB of 1.0 GiB — 41 of 42 files
-unchanged (1 uploaded, 1 of 57 chunks uploaded)".
+Each sync walks the filesystem, computes every file's one SHA-256,
+uploads the chunks of only the files whose hash is absent from the
+local manifest copy (already known to be in the cloud — including a
+renamed file with identical contents, and a second file with identical
+contents), then uploads the new manifest, updates the local copy
+(`~/y4y0-cloud/manifest.json`), and deletes cloud objects the new
+manifest no longer references (files that changed or were deleted).
+A mode-only or settings-only change uploads no file chunks except the
+settings file's own chunk when it changed, only the manifest. Restore
+downloads the manifest and, for each file, its chunks by file hash +
+index in order, concatenates them, verifies the reassembled file's
+SHA-256 matches the manifest's single hash and its size, and writes
+the file directly to its guest path (a hidden temp file in the same
+directory, renamed on success). A file that cannot be written — for
+example a root-owned OS-image path when restore runs as the guest
+user, whose copy already matches the image — is skipped with a
+warning and the restore continues with the remaining files; run
+`doas y4y0-cloud --restore` to write root-owned paths too. The sync
+result reports the saving, e.g. "uploaded 12 KiB
+of 1.0 GiB — 41 of 42 files unchanged (1 uploaded, 1 of 57 chunks
+uploaded)". Unreadable files (and files that change while uploading)
+are skipped with a plain warning on stderr instead of failing the
+sync; the result line counts them.
 
 After each successful sync (and on demand via the tray's *Clean up cloud
 storage* or `--cleanup`), the app garbage-collects: it lists the user's
@@ -212,80 +219,133 @@ reports that it skipped. Freed objects stop counting toward the 11 GB
 quota immediately (the service subtracts each delete from its usage
 record).
 
-## Snapshot file: page companion spec
+## Syncing the filesystem directly
 
-This app treats the local snapshot as files plus settings; it never parses
-ext4 and never rebuilds a disk image. Producing and consuming the snapshot
-is the page-side companion piece (not in this repo, a separate follow-up).
-The file-level format defined here is the contract the page and the app
-agree on. The local snapshot location and manifest path are unchanged:
-`~/y4y0-cloud/snapshot.y4y0snap` is the file-level snapshot file and
-`~/y4y0-cloud/manifest.json` is the local manifest copy.
+The app runs inside the guest, so sync needs no snapshot file and no
+page export step: `y4y0-cloud --sync` in a guest terminal walks the
+live filesystem under `/` recursively (minus the ignore rules below),
+hashes every regular file, uploads the changed files' chunks, and
+updates the local manifest at `~/y4y0-cloud/manifest.json` (the last
+synced state). `--restore` downloads the manifest and chunks and
+writes every file back to its guest path, verifying size and SHA-256
+as it goes. Symlinks are not followed or synced (their targets sync at
+their real paths); directories that cannot be listed and files that
+cannot be read are skipped with a warning, never a failed sync.
 
-### Local snapshot container (`snapshot.y4y0snap`, version 2)
+Because the whole guest filesystem is small (tens of MiB), every file
+participates — there is no include list to maintain. The defaults in
+the next section keep the read-only OS image, the virtual
+filesystems, the ephemeral tmpfs directories, and y4y0-cloud's own
+metadata out of the walk.
 
+## Ignore file (`~/.y4y0ignore`)
+
+Sync excludes paths matching the ignore rules: built-in defaults,
+plus the user's `~/.y4y0ignore` (override the path with
+`Y4Y0_CLOUD_IGNORE_PATH`). A missing ignore file means defaults only.
+Patterns are matched against guest absolute paths, `.gitignore`-style:
+
+- one pattern per line; blank lines and `#` comments are ignored;
+  trailing whitespace is trimmed;
+- `pattern` ignores matching files and directories (and everything
+  under a matched directory);
+- `pattern/` matches directories only (and therefore everything under
+  them);
+- `!pattern` re-includes: a later negation overrides an earlier
+  ignore, including a built-in default. `\!` and `\#` at the start
+  of a line are literal;
+- a pattern with no `/` (other than a trailing one) matches the file
+  or directory name at any depth: `*.log` ignores every `*.log` file
+  anywhere;
+- a pattern with a `/` is anchored at the filesystem root and matched
+  against the whole absolute path; a leading `/` is optional
+  (`home/user/cache/` means `/home/user/cache/`);
+- globs: `*` matches any run of characters except `/`; `?` matches
+  one character except `/`; `**` as a whole path segment matches any
+  number of path segments (including zero), so `a/**/b` matches
+  `a/b`, `a/x/b` and `a/x/y/b`, and a trailing `/**` matches
+  everything under a directory. Character classes (`[...]`) are not
+  supported and match literally.
+
+When several patterns match, the last one wins (built-in defaults
+first, then the user file top to bottom). Examples:
+
+```gitignore
+# everything under ~/cache except one file I care about
+/home/user/cache/
+!/home/user/cache/keep.txt
+
+# junk everywhere, but keep the logs in one place
+*.log
+!/home/user/logs/*.log
 ```
-offset  size  contents
-0       8     magic "Y4Y0SNAP"
-8       1     version (2)
-9       4     settings length in bytes, big-endian u32
-13      N     page settings JSON (the localStorage kw.settings export:
-              distro, memory, CPUs, net, display, sound)
-13+N    per file, in order until end of file:
-          4   path length in bytes, big-endian u32 (1..=8192)
-          8   file size in bytes, big-endian u64
-          4   mode: permission bits (0..=0o7777), or 0xFFFFFFFF when the
-              page cannot provide a mode
-          P   file path bytes (UTF-8, relative POSIX: no leading '/',
-              no empty, '.' or '..' segment), then the file contents
-```
 
-Version 1 was the same header followed by one raw disk image; the app
-rejects it with a re-export prompt rather than misreading it as files.
-The page enumerates the files (regular files only), writes each entry in
-path order, and stores permission bits only (mask any file-type bits
-from a raw `st_mode`).
+Built-in defaults (always applied unless a `!` negation in the user
+file overrides them): the read-only OS image directories `/usr`,
+`/bin`, `/sbin`, `/lib`; the virtual filesystems `/proc`, `/sys`,
+`/dev`; the ephemeral tmpfs dirs `/run`, `/tmp`, `/var/run`,
+`/var/tmp`, `/var/cache`; and y4y0-cloud's own metadata
+(`~/y4y0-cloud/manifest.json`, `state.txt`, `session.txt`,
+`config.txt`, and the legacy snapshot-file location), so a sync never
+uploads its own metadata. Note `/home/user/.y4y0ignore` itself is not
+ignored: it syncs as a regular file, so your ignore rules travel with
+the sync.
+
+## Page settings
+
+The page settings (`kw.settings` in localStorage) travel with the
+sync as a regular file at `~/.config/y4y0/settings.json` in the guest
+(override with `Y4Y0_CLOUD_SETTINGS_PATH`):
+
+- the **page writes** the settings JSON to that guest file whenever
+  the settings change while the guest is running (and once after
+  boot, so the file is current for the next sync);
+- **y4y0-cloud syncs** that file like any other file under `/`, and
+  also mirrors its bytes into the manifest `settings` field;
+- **on restore**, y4y0-cloud writes the file back like any other (a
+  manifest that carries settings only in the mirror field — the
+  snapshot-era shape — has the mirror written to the settings file);
+- the **page reads** the guest file after boot and adopts it into
+  localStorage when it differs (for example after a restore in the
+  guest), so the restored settings apply from the next boot.
+
+localStorage stays authoritative inside the page itself; the guest
+file is the travelling copy. Changing settings and immediately
+running `--sync` is fine because the page's write to the guest file
+happens as part of the settings change.
 
 ### Manifest (cloud `manifest.enc` plaintext; local copy `manifest.json`)
 
-One JSON object (version 2). Every file entry carries exactly one hash —
-the SHA-256 of the whole file contents:
+One JSON object (version 2). Every file entry carries exactly one
+hash — the SHA-256 of the whole file contents:
 
 ```json
 {"version":2,"salt_hex":"…","nonce_hex":"…",
  "chunk_salt_hex":"…","chunk_base_nonce_hex":"…",
  "chunk_key_check_hex":"…","iterations":600000,"chunk_size":1048576,
- "files":[{"path":"home/user/notes.txt","size":123,
+ "files":[{"path":"/home/user/notes.txt","size":123,
             "sha256":"<64 lowercase hex, whole file>",
             "chunks":1,"chunk_size":1048576,"mode":420}],
  "settings":{…page settings…},"settings_hex":"<same settings bytes, hex>"}
 ```
 
-- `path` — relative POSIX path; `size` — bytes;
-  `sha256` — the file's single hash; `chunks` — number of transfer chunks,
-  `ceil(size / chunk_size)` (0 for an empty file); `chunk_size` — 1048576
-  (1 MiB, sized to fit the service's 4 MiB per-object cap);
-  `mode` — permission bits (decimal; 420 = 0o644) or `null` where the
-  page cannot provide them.
-- The top-level crypto fields (`salt_hex`, `nonce_hex`, `chunk_salt_hex`,
-  `chunk_base_nonce_hex`, `chunk_key_check_hex`, `iterations`) are the
-  app's encryption bookkeeping (see *Encryption*); `settings` is the page
-  settings JSON verbatim and `settings_hex` the same bytes hex-encoded.
-- The app computes each file's hash from the container contents, so the
-  page does not hash files for the manifest; it supplies path, size,
-  mode, and contents. On restore the app writes the container back (same
-  entries, same order as the manifest) and the page restores each file
-  and its mode from it.
-
-- Page **export** writes this container to the agreed snapshot path; the
-  tray app's *Sync to cloud* then file-level delta-syncs it.
-- Page **import** reads the snapshot the tray app restored to the same
-  path and restores the files (with their modes) and the settings into
-  the guest.
-- The sync state (`last_sync`, `last_action`) lives in `state.txt` next to
-  the snapshot and drives the tray status line. It is not part of the
-  snapshot and is never uploaded. The local manifest copy (`manifest.json`,
-  plaintext JSON) also lives next to the snapshot; its encrypted form is
+- `path` — the file's absolute guest path; `size` — bytes;
+  `sha256` — the file's single hash; `chunks` — number of transfer
+  chunks, `ceil(size / chunk_size)` (0 for an empty file);
+  `chunk_size` — 1048576 (1 MiB, sized to fit the service's 4 MiB
+  per-object cap); `mode` — permission bits (decimal; 420 = 0o644) or
+  `null` where unavailable. Manifests from the snapshot-file era
+  carry relative paths (no leading `/`); restore still accepts those,
+  reading them as `/` + path.
+- The top-level crypto fields (`salt_hex`, `nonce_hex`,
+  `chunk_salt_hex`, `chunk_base_nonce_hex`, `chunk_key_check_hex`,
+  `iterations`) are the app's encryption bookkeeping (see
+  *Encryption*); `settings` mirrors the settings file's bytes (see
+  *Page settings*) and `settings_hex` the same bytes hex-encoded.
+- The sync state (`last_sync`, `last_action`) lives in `state.txt`
+  next to the config file and drives the tray status line. It is not
+  synced. The local manifest copy (`~/y4y0-cloud/manifest.json`,
+  plaintext JSON) exists only on this machine; its encrypted form is
   the cloud `manifest.enc` object.
 
 ## Encryption
@@ -328,21 +388,29 @@ the point of client-side encryption.
 
 ## Verification done
 
-- `cargo test` (46 tests): PBKDF2 against the RFC 7914 vector; SHA-256
-  known vectors; file-level snapshot parsing, per-file hashing, and
-  chunk reading at chunk boundaries (short final chunk, empty file,
-  bad magic, version-1 rejection, truncation, unsafe/duplicate paths,
-  bad modes); manifest JSON roundtrips (settings with braces/quotes/
-  whitespace, quoted/unicode paths, corrupt manifests, one hash per
-  file) and `files/<file-hash>/<index>` keys; file-level two-sync
-  against an in-memory store (first sync uploads every file's chunks +
+- `cargo test` (58 tests): PBKDF2 against the RFC 7914 vector; SHA-256
+  known vectors; the ignore matcher (built-in defaults excluding the OS
+  image dirs, virtual filesystems, tmpfs dirs, and y4y0-cloud's own
+  metadata; directory exclusion, `*`/`**`/`?` globs, basename vs
+  anchored patterns, `!` negation overriding defaults, last-match-wins,
+  walk pruning decisions); manifest JSON roundtrips (settings with
+  braces/quotes/whitespace, quoted/unicode paths, corrupt manifests,
+  legacy relative paths, one hash per file) and
+  `files/<file-hash>/<index>` keys; direct-filesystem two-sync against
+  an in-memory store (first sync uploads every file's chunks +
   manifest; changing one file uploads only that file's chunks plus the
-  manifest, no `snapshot.enc` and no `chunks/` object ever written),
-  unchanged re-sync (manifest only, including after a rename),
-  identical files, a file larger than one chunk splitting into 3 chunks
-  and reassembling byte-identical with its single SHA-256 verified,
-  passphrase change, tampered chunk, and wrong-passphrase restore
-  preserving the local file; UTC date math;
+  manifest, no `snapshot.enc` and no `chunks/` object ever written; no
+  snapshot file anywhere), unchanged re-sync (manifest only, including
+  after a rename), identical files, a file larger than one chunk
+  splitting into 3 chunks and reassembling byte-identical at its guest
+  path with its single SHA-256 verified, passphrase change, tampered
+  chunk skipped without placing, wrong-passphrase restore preserving
+  the local file, default-excluded OS/metadata paths absent from the
+  manifest, a user `~/.y4y0ignore` honoured (directory exclusion +
+  negation), an unreadable file skipped with a warning, symlinks
+  skipped, file modes restored, and the page settings file travelling
+  both as a regular file and as the manifest mirror (including mirror
+  restore when the file itself was not synced); UTC date math;
   service-URL normalization; session-file save/load/clear including the
   mode-0600 check on Unix; hand-rolled JSON escape/parse; and the
   service client against a loopback mock of the service API over real
@@ -361,26 +429,33 @@ the point of client-side encryption.
   and the 11 GB per-user storage quota (413 with nothing stored,
   overwrite deltas, deletes freeing space, usage matching stored bytes)
   plus the paginated object list used by cleanup.
-- End-to-end with the release binary against the deployed service and
-  the real `y4y0-cloud` bucket (throwaway accounts, cleaned up
-  afterwards: every uploaded object deleted and the D1 account rows
-  verified gone, 0 remaining): `--check` reported not-signed-in
-  (exit 1); `--login` created the account and stored a mode-0600
-  session; `--check` then reported signed-in (exit 0); with a synthetic
-  file-level snapshot (4 files, including a 2,098,151-byte file larger
-  than one chunk and an empty file), the first sync uploaded all files
-  (5 chunks + manifest); after changing only one small file, the second
-  sync uploaded only that file's chunk + manifest ("3 of 4 files
-  unchanged (1 uploaded, 1 of 5 chunks uploaded)"); restore after
-  deleting the local snapshot and manifest reproduced the container
-  byte-identically, with every file's contents, mode, and single
-  SHA-256 verified; wrong-passphrase restore failed (exit 1) leaving
-  the local snapshot untouched; a second throwaway account's restore
-  got a manifest 404 and placed no file (prefix isolation);
-  `--logout` removed the local session. (Earlier live testing also
-  surfaced the deployed runtime's 100,000-iteration PBKDF2 cap, worked
-  around by chained passes in the service, and ureq's need for the
-  explicit `native-tls` connector for HTTPS.)
+- End-to-end in a real guest boot (the Alpine image on the base bundle
+  via `guest/tools/vm-run.ts`'s Node SDK, the locally built musl
+  binary streamed into the guest, throwaway accounts against the
+  deployed service, cleaned up afterwards — every uploaded object
+  deleted and the D1 account rows verified gone, 0 remaining):
+  with **no snapshot file present**, `y4y0-cloud --sync` run as the
+  guest user walked `/` and uploaded the filesystem directly (67
+  files synced; the manifest held `/home/...`, `/etc/...` and
+  `/data/...` paths and no `/usr`, `/bin`, `/sbin`, `/lib`, `/proc`,
+  `/sys`, `/dev`, `/run` or `/tmp` paths; unreadable root-only files
+  were skipped with warnings); a second sync after appending to one
+  file uploaded only that file (11.3 KiB of 6.6 MiB — 66 of 67 files
+  unchanged, 1 chunk uploaded, the changed file's orphaned chunk
+  freed by the automatic cleanup); after deleting the changed file,
+  the settings file, and a `/data` blob, `--restore` wrote them back
+  byte-identically (SHA-256 verified; the settings file's contents
+  intact), skipped the root-owned OS-image files it cannot write as
+  the guest user with warnings, and a third sync was again
+  delta-sized. A user ignore pattern (`/home/user/cache/`) kept its
+  file out of the sync and out of the restore. The page settings
+  push/pull guest file paths (`~/.config/y4y0/settings.json`, written
+  atomically through the page's `vm.spawn` stdin path and read back
+  through `vm.exec`) were also exercised in a guest boot. (Earlier
+  live testing also surfaced the deployed runtime's
+  100,000-iteration PBKDF2 cap, worked around by chained passes in
+  the service, and ureq's need for the explicit `native-tls`
+  connector for HTTPS.)
 - Garbage-collection end-to-end against the deployed service and real
   bucket (throwaway account, cleaned up afterwards, 0 objects and
   0 account rows remaining): after a first sync, a planted 100-byte
@@ -391,7 +466,7 @@ the point of client-side encryption.
   stored bytes at every step (1057 -> 797 bytes), a wrong-passphrase
   `--cleanup` skipped without deleting anything, and a correct
   on-demand `--cleanup` freed a further planted 50-byte orphan.
-- Stripped release binary: 930,992 bytes, under 1 MiB (see build notes
+- Stripped release binary: 947,680 bytes, under 1 MiB (see build notes
   above; check with `stat -f%z target/release/y4y0-cloud` on macOS).
 
 ## Still open
@@ -403,12 +478,6 @@ the point of client-side encryption.
   open on the service side: no password reset or account recovery,
   and no in-Worker rate limiting on `/auth/*` (see the service
   README's *Known limits*).
-- **Page companion** (the remaining piece): producing and consuming the
-  file-level `.y4y0snap` snapshot defined above in the y4y0 page
-  (separate follow-up, not in this repo). The page/guest must enumerate
-  the files, write the version-2 container on export, and restore the
-  files and settings from it on import; this app and the service already
-  handle that format end to end.
 - **Platforms**: macOS is the primary target (menu-bar tray via AppKit).
   Other platforms build and run the same sync logic with a polling loop
   where the native tray backend requires no run loop; treat them as

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 Michael Hoyt
 
-//! The file-level sync manifest: one JSON object listing every file in
-//! the snapshot with ONE SHA-256 hash per file (of the whole file
-//! contents), plus the page settings JSON.
+//! The file-level sync manifest: one JSON object listing every synced
+//! file on the guest filesystem with ONE SHA-256 hash per file (of the
+//! whole file contents), plus a mirror of the page settings JSON.
 //!
 //! Via the service the manifest object is `manifest.enc` (stored
 //! server-side under `users/<username>/manifest.enc`): the 61-byte
@@ -12,7 +12,7 @@
 //! anything) followed by the XChaCha20-Poly1305 ciphertext of this JSON.
 //! The JSON repeats `salt_hex` / `nonce_hex` / `iterations` for the
 //! manifest key; restore checks they match the header. A plaintext copy
-//! of the same JSON sits next to the local snapshot (`manifest.json`)
+//! of the same JSON sits at `~/y4y0-cloud/manifest.json`
 //! so sync knows which file hashes are already in the cloud without
 //! downloading anything.
 //!
@@ -23,17 +23,21 @@
 //! {"version":2,"salt_hex":"...","nonce_hex":"...",
 //!  "chunk_salt_hex":"...","chunk_base_nonce_hex":"...",
 //!  "chunk_key_check_hex":"...","iterations":600000,"chunk_size":1048576,
-//!  "files":[{"path":"home/user/notes.txt","size":123,
+//!  "files":[{"path":"/home/user/notes.txt","size":123,
 //!             "sha256":"<64 lowercase hex of the whole file>",
 //!             "chunks":1,"chunk_size":1048576,"mode":420}],
 //!  "settings":{...page settings...},"settings_hex":"<same bytes, hex>"}
 //! ```
 //!
-//! `path` is relative POSIX; `size` is in bytes; `sha256` is the file's
-//! single hash; `chunks` is ceil(size / chunk_size) (0 for an empty
-//! file); `mode` is permission bits (0..=0o7777) or `null` when the
-//! page cannot provide a mode. `settings_hex` carries the settings
-//! bytes losslessly and restore prefers it.
+//! `path` is the file's absolute guest path (`/...`); manifests from
+//! the earlier snapshot-file era carry relative paths (no leading
+//! `/`), which restore still accepts (read as `/` + path). `size` is
+//! in bytes; `sha256` is the file's single hash; `chunks` is
+//! ceil(size / chunk_size) (0 for an empty file); `mode` is permission
+//! bits (0..=0o7777) or `null` when unavailable. `settings` mirrors
+//! the page settings file (`~/.config/y4y0/settings.json`, itself
+//! synced as a regular file) for compatibility; `settings_hex`
+//! carries the same bytes losslessly and restore prefers it.
 //!
 //! File chunks use a separate stable key: `chunk_salt_hex` /
 //! `chunk_base_nonce_hex` are generated once (first sync) and carried in
@@ -57,8 +61,66 @@
 use std::collections::HashSet;
 
 use crate::service::json_escape;
-use crate::snapshot::{chunk_count, validate_relative_path, MODE_MAX};
 use crate::util::{hex_decode, hex_encode, Res};
+
+/// Highest permission-bits value (setuid/setgid/sticky + rwxrwxrwx).
+pub const MODE_MAX: u32 = 0o7777;
+/// Longest accepted guest file path, in bytes.
+pub const MAX_PATH_LEN: usize = 8192;
+
+/// A manifest file path must name a file inside the guest filesystem:
+/// absolute (`/home/user/notes.txt`, current form) or relative
+/// (`home/user/notes.txt`, legacy snapshot-era form, read as
+/// `/` + path) — but never empty, NUL-bearing, trailing-slash, or
+/// carrying an empty, `.` or `..` segment, so a restored path can
+/// never escape the filesystem root it is written under.
+pub fn validate_guest_path(path: &str) -> Res<()> {
+    if path.is_empty() {
+        return Err("file path is empty".into());
+    }
+    if path.len() > MAX_PATH_LEN {
+        return Err(format!("file path is too long ({} bytes)", path.len()));
+    }
+    if path.contains('\0') {
+        return Err("file path contains a NUL byte".into());
+    }
+    if path.ends_with('/') {
+        return Err(format!("file path {path:?} is not a file path"));
+    }
+    let body = path.strip_prefix('/').unwrap_or(path);
+    if body.is_empty() {
+        return Err(format!("file path {path:?} is not a file path"));
+    }
+    for segment in body.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(format!("file path {path:?} is not a file path"));
+        }
+    }
+    Ok(())
+}
+
+/// Number of `chunk_size` transfer chunks needed for `size` bytes
+/// (0 for an empty file: it has no chunk objects).
+pub fn chunk_count(size: u64, chunk_size: u64) -> u64 {
+    if chunk_size == 0 {
+        return 0;
+    }
+    size.div_ceil(chunk_size)
+}
+
+/// Byte length of file chunk `index` (full chunks except possibly the last).
+pub fn file_chunk_len(size: u64, chunk_size: u64, index: u64) -> Res<u64> {
+    if chunk_size == 0 {
+        return Err("chunk size must be positive".into());
+    }
+    let start = index
+        .checked_mul(chunk_size)
+        .ok_or_else(|| "file chunk index overflow".to_string())?;
+    if start >= size {
+        return Err("file chunk index out of range".into());
+    }
+    Ok(chunk_size.min(size - start))
+}
 
 pub const CHUNK_SIZE: u64 = 1 << 20;
 pub const MANIFEST_KEY: &str = "manifest.enc";
@@ -69,10 +131,11 @@ pub const MANIFEST_VERSION: u64 = 2;
 /// hash-derived, so manifest and chunk nonces do not collide.
 pub const MANIFEST_NONCE_COUNTER: u64 = u64::MAX;
 
-/// One file in the snapshot: the contract the page and the app share.
+/// One synced file: its guest path and single hash.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FileEntry {
-    /// Relative POSIX path (`home/user/notes.txt`).
+    /// Absolute guest path (`/home/user/notes.txt`); legacy manifests
+    /// may carry the relative form (`home/user/notes.txt`).
     pub path: String,
     /// File size in bytes.
     pub size: u64,
@@ -82,7 +145,7 @@ pub struct FileEntry {
     pub chunks: u64,
     /// Transfer chunk size in bytes (1 MiB; fits the service object cap).
     pub chunk_size: u64,
-    /// Permission bits (0..=0o7777) where the page can provide them.
+    /// Permission bits (0..=0o7777) where available.
     pub mode: Option<u32>,
 }
 
@@ -99,7 +162,7 @@ pub struct Manifest {
     pub iterations: u32,
     pub chunk_size: u64,
     pub settings: Vec<u8>,
-    /// Every file in the snapshot, in snapshot order.
+    /// Every synced file, in walk (path-sorted) order.
     pub files: Vec<FileEntry>,
 }
 
@@ -118,7 +181,7 @@ impl Manifest {
                 Ok(s) => s.to_string(),
                 Err(_) => {
                     return Err(
-                        "snapshot settings are not valid UTF-8 JSON; cannot embed them \
+                        "the settings file is not valid UTF-8 JSON; cannot embed it \
                          in the sync manifest"
                             .into(),
                     )
@@ -489,7 +552,7 @@ fn mode_field(obj: &str) -> Res<Option<u32>> {
 fn parse_file_entry(obj: &str) -> Res<FileEntry> {
     let path_start = value_start(obj, "path")?;
     let (path, after_path) = scan_string(obj, path_start)?;
-    validate_relative_path(&path).map_err(|e| format!("corrupt manifest ({e})"))?;
+    validate_guest_path(&path).map_err(|e| format!("corrupt manifest ({e})"))?;
     let rest = &obj[after_path..];
     let size = number_field(rest, "size")?;
     let sha256 = string_field(rest, "sha256")?;
@@ -568,7 +631,7 @@ mod tests {
             settings: b"{\"note\":\"brace } and \\\"quote\\\"\",\"n\":[1,{\"x\":2}]}".to_vec(),
             files: vec![
                 FileEntry {
-                    path: "home/user/notes.txt".to_string(),
+                    path: "/home/user/notes.txt".to_string(),
                     size: 5,
                     sha256: sha256_hex(b"hello"),
                     chunks: 1,
@@ -576,7 +639,7 @@ mod tests {
                     mode: Some(0o644),
                 },
                 FileEntry {
-                    path: "data/big.bin".to_string(),
+                    path: "/data/big.bin".to_string(),
                     size: 2 * CHUNK_SIZE + 7,
                     sha256: sha256_hex(b"big"),
                     chunks: 3,
@@ -584,7 +647,7 @@ mod tests {
                     mode: None,
                 },
                 FileEntry {
-                    path: "empty".to_string(),
+                    path: "/empty".to_string(),
                     size: 0,
                     sha256: sha256_hex(b""),
                     chunks: 0,
@@ -602,7 +665,7 @@ mod tests {
         let text = String::from_utf8(json.clone()).unwrap();
         assert!(text.contains("\"version\":2"), "{text}");
         assert!(text.contains("\"chunk_size\":1048576"), "{text}");
-        assert!(text.contains("\"path\":\"home/user/notes.txt\""), "{text}");
+        assert!(text.contains("\"path\":\"/home/user/notes.txt\""), "{text}");
         assert!(text.contains("\"sha256\":\""), "{text}");
         assert!(text.contains("\"chunks\":3"), "{text}");
         assert!(text.contains("\"mode\":420"), "{text}");
@@ -626,7 +689,7 @@ mod tests {
     #[test]
     fn quoted_and_unicode_paths_roundtrip() {
         let mut m = sample();
-        m.files[0].path = "usér/\"size\" notes.txt".to_string();
+        m.files[0].path = "/usér/\"size\" notes.txt".to_string();
         assert_eq!(Manifest::from_json(&m.to_json().unwrap()).unwrap(), m);
     }
 
@@ -649,9 +712,12 @@ mod tests {
         // Mode above permission bits.
         let bad = text.replace("\"mode\":420", "\"mode\":33188");
         assert!(Manifest::from_json(bad.as_bytes()).is_err());
-        // Absolute path.
-        let bad = text.replace("home/user/notes.txt", "/home/user/notes.txt");
+        // Escaping path.
+        let bad = text.replace("/home/user/notes.txt", "../escape.txt");
         assert!(Manifest::from_json(bad.as_bytes()).is_err());
+        // Legacy relative paths (snapshot era) still parse.
+        let legacy = text.replace("/home/user/notes.txt", "home/user/notes.txt");
+        assert!(Manifest::from_json(legacy.as_bytes()).is_ok());
         // Not JSON at all.
         assert!(Manifest::from_json(b"not json").is_err());
         assert!(Manifest::from_json(b"").is_err());
