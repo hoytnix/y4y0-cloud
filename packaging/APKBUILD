@@ -7,7 +7,7 @@
 # aarch64 container; the Rust toolchain there comes from rustup, so
 # makedepends lists only the apk-provided build requirements.
 pkgname=y4y0-cloud
-pkgver=0.1.4
+pkgver=0.1.5
 pkgrel=0
 pkgdesc="Manual sync of the live guest filesystem via the y4y0 Cloud service"
 url="https://github.com/hoytnix/y4y0-cloud"

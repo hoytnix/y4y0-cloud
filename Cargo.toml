@@ -3,7 +3,7 @@
 
 [package]
 name = "y4y0-cloud"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2021"
 rust-version = "1.92"
 description = "Manual system-tray sync of the live guest filesystem (minus ignore rules) via the y4y0 Cloud service (per-user ciphertext storage in a private R2 bucket), encrypted with a passphrase."
